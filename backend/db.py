@@ -1,5 +1,5 @@
 """
-Namma Stay — SQLite Database Layer, Pricing Engine, Distance Utilities & Demo Seed Data.
+Namma Stay — SQLite Database Layer, Provenance Tracking, Pricing Engine & Migrations.
 Zero external dependencies (Python 3.10+ standard library only).
 """
 
@@ -8,21 +8,89 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import math
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    from .geo import (
+        AIT_CAMPUS_ADDRESS,
+        AIT_CAMPUS_FULL_NAME,
+        AIT_CAMPUS_LAT,
+        AIT_CAMPUS_LNG,
+        AIT_CAMPUS_NAME,
+        AIT_CAMPUS_OSM_URL,
+        AIT_PRIORITY_SUBAREAS,
+        AIT_RADIUS_KM,
+        BENGALURU_LANDMARKS,
+        BENGALURU_LOCALITIES,
+        distance_from_ait_km,
+        haversine_km,
+    )
+except ImportError:
+    from geo import (
+        AIT_CAMPUS_ADDRESS,
+        AIT_CAMPUS_FULL_NAME,
+        AIT_CAMPUS_LAT,
+        AIT_CAMPUS_LNG,
+        AIT_CAMPUS_NAME,
+        AIT_CAMPUS_OSM_URL,
+        AIT_PRIORITY_SUBAREAS,
+        AIT_RADIUS_KM,
+        BENGALURU_LANDMARKS,
+        BENGALURU_LOCALITIES,
+        distance_from_ait_km,
+        haversine_km,
+    )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 IS_VERCEL = bool(os.environ.get("VERCEL"))
 DATA_DIR = Path("/tmp/namma_stay_data") if IS_VERCEL else (BASE_DIR / "data")
 UPLOADS_DIR = Path("/tmp/namma_stay_uploads") if IS_VERCEL else (BASE_DIR / "frontend" / "uploads")
 DEFAULT_DB_PATH = Path(os.environ.get("SQLITE_DB_PATH", str(DATA_DIR / "namma_stay.db")))
+SNAPSHOT_DB_PATH = BASE_DIR / "backend" / "seed_bengaluru.db"
 _DB_READY_PATHS: set[str] = set()
+
+VERIFICATION_STATUSES = (
+    "source_listed",
+    "owner_confirmed",
+    "physically_verified",
+    "needs_update",
+    "pending_review",
+    "rejected",
+)
+
+APPROVAL_STATUSES = (
+    "approved",
+    "pending",
+    "rejected",
+    "suspended",
+    "deactivated",
+)
+
+OWNER_CONFIRMATION_STATUSES = (
+    "unconfirmed",
+    "pending_confirmation",
+    "owner_confirmed",
+)
+
+GENDER_CATEGORIES = (
+    "boys",
+    "girls",
+    "unisex",
+    "not_disclosed",
+)
+
+LEGACY_VERIFICATION_MAP = {
+    "verified": "physically_verified",
+    "owner_provided": "owner_confirmed",
+    "pending": "pending_review",
+}
 
 AMENITY_SEED = [
     ("wifi", "Wi-Fi", "Connectivity", "wifi"),
@@ -37,9 +105,11 @@ AMENITY_SEED = [
     ("attached_bathroom", "Attached bathroom", "Room", "bath"),
     ("common_bathroom", "Common bathroom", "Room", "droplets"),
     ("drinking_water", "Drinking water", "Utilities", "cup"),
+    ("water_purifier", "Water purifier", "Utilities", "droplets"),
     ("lift", "Lift", "Building", "arrow-up"),
     ("gym", "Gym", "Lifestyle", "dumbbell"),
     ("common_area", "Common area", "Lifestyle", "sofa"),
+    ("study_area", "Study area", "Lifestyle", "book"),
 ]
 
 
@@ -74,20 +144,6 @@ def slugify(text: str) -> str:
     return text.strip("-") or "pg-listing"
 
 
-def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
-    r = 6371.0
-    d_lat = math.radians(lat2 - lat1)
-    d_lng = math.radians(lng2 - lng1)
-    a = (
-        math.sin(d_lat / 2) ** 2
-        + math.cos(math.radians(lat1))
-        * math.cos(math.radians(lat2))
-        * math.sin(d_lng / 2) ** 2
-    )
-    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-    return round(r * c, 2)
-
-
 def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     path = db_path or Path(os.environ.get("SQLITE_DB_PATH", str(DEFAULT_DB_PATH)))
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -101,14 +157,20 @@ def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
 
 
 def ensure_db_ready(db_path: Path | None = None) -> None:
-    """Initialize schema & seed demo data once per DB path (Vercel cold-start safe)."""
+    """Initialize schema, migrate columns, and seed reference data once per DB path."""
     path = db_path or Path(os.environ.get("SQLITE_DB_PATH", str(DEFAULT_DB_PATH)))
     key = str(path.resolve()) if path.exists() else str(path)
     if key in _DB_READY_PATHS and path.exists():
         return
+    # On Vercel cold start (or fresh production DB), hydrate from sanitized real Bengaluru snapshot
+    is_demo_env = os.environ.get("DEMO_MODE", "false").lower() == "true"
+    if not path.exists() and not is_demo_env and SNAPSHOT_DB_PATH.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(SNAPSHOT_DB_PATH, path)
     conn = get_connection(path)
     try:
         init_schema(conn)
+        migrate_schema(conn)
         seed_database(conn)
         _DB_READY_PATHS.add(str(path.resolve()))
     finally:
@@ -177,7 +239,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             avg_triple_est INTEGER,
             description TEXT,
             data_source_note TEXT NOT NULL,
-            is_demo INTEGER NOT NULL DEFAULT 1,
+            is_demo INTEGER NOT NULL DEFAULT 0,
             UNIQUE(city, name)
         );
 
@@ -189,7 +251,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             locality TEXT NOT NULL,
             lat REAL NOT NULL,
             lng REAL NOT NULL,
-            is_demo INTEGER NOT NULL DEFAULT 1
+            is_demo INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS amenities (
@@ -206,20 +268,21 @@ def init_schema(conn: sqlite3.Connection) -> None:
             slug TEXT NOT NULL UNIQUE,
             owner_id INTEGER,
             name TEXT NOT NULL,
-            city TEXT NOT NULL,
+            city TEXT NOT NULL DEFAULT 'Bengaluru',
             locality TEXT NOT NULL,
-            address TEXT NOT NULL,
+            address TEXT,
             lat REAL NOT NULL,
             lng REAL NOT NULL,
-            description TEXT NOT NULL,
-            gender_category TEXT NOT NULL CHECK(gender_category IN ('boys', 'girls', 'unisex')),
+            description TEXT,
+            gender_category TEXT NOT NULL DEFAULT 'not_disclosed'
+                CHECK(gender_category IN ('boys', 'girls', 'unisex', 'not_disclosed')),
             food_included INTEGER,
             food_notes TEXT,
-            meals_breakfast INTEGER NOT NULL DEFAULT 0,
-            meals_lunch INTEGER NOT NULL DEFAULT 0,
-            meals_dinner INTEGER NOT NULL DEFAULT 0,
-            veg_available INTEGER NOT NULL DEFAULT 0,
-            non_veg_available INTEGER NOT NULL DEFAULT 0,
+            meals_breakfast INTEGER,
+            meals_lunch INTEGER,
+            meals_dinner INTEGER,
+            veg_available INTEGER,
+            non_veg_available INTEGER,
             food_charge_monthly INTEGER,
             electricity_charge_type TEXT NOT NULL DEFAULT 'not_disclosed'
                 CHECK(electricity_charge_type IN ('included', 'fixed', 'metered', 'not_disclosed')),
@@ -241,14 +304,37 @@ def init_schema(conn: sqlite3.Connection) -> None:
             contact_whatsapp TEXT,
             contact_email TEXT,
             official_website TEXT,
+            source_name TEXT,
+            source_url TEXT,
+            source_external_id TEXT,
+            source_last_checked_at TEXT,
+            license_attribution TEXT,
+            owner_confirmation_status TEXT NOT NULL DEFAULT 'unconfirmed'
+                CHECK(owner_confirmation_status IN ('unconfirmed', 'pending_confirmation', 'owner_confirmed')),
+            geo_validated INTEGER NOT NULL DEFAULT 0,
+            geo_validation_note TEXT,
+            photo_rights_note TEXT,
+            postal_code TEXT,
+            nearby_landmark TEXT,
+            audience_type TEXT NOT NULL DEFAULT 'not_disclosed',
+            owner_confirmed_at TEXT,
+            merged_into_pg_id INTEGER,
+            distance_from_ait_km REAL,
+            ait_walking_distance_km REAL,
+            ait_walking_duration_min INTEGER,
+            ait_driving_distance_km REAL,
+            ait_driving_duration_min INTEGER,
+            ait_route_source TEXT,
+            ait_route_checked_at TEXT,
+            near_ait INTEGER NOT NULL DEFAULT 0,
             is_demo INTEGER NOT NULL DEFAULT 0,
             is_featured INTEGER NOT NULL DEFAULT 0,
             featured_label TEXT,
-            verification_status TEXT NOT NULL DEFAULT 'pending'
-                CHECK(verification_status IN ('verified', 'owner_provided', 'pending', 'needs_update')),
+            verification_status TEXT NOT NULL DEFAULT 'pending_review'
+                CHECK(verification_status IN ('source_listed', 'owner_confirmed', 'physically_verified', 'needs_update', 'pending_review', 'rejected')),
             verification_notes TEXT,
             approval_status TEXT NOT NULL DEFAULT 'pending'
-                CHECK(approval_status IN ('approved', 'pending', 'rejected', 'suspended')),
+                CHECK(approval_status IN ('approved', 'pending', 'rejected', 'suspended', 'deactivated')),
             verified_at TEXT,
             images_json TEXT NOT NULL DEFAULT '[]',
             last_updated_at TEXT NOT NULL,
@@ -261,9 +347,9 @@ def init_schema(conn: sqlite3.Connection) -> None:
             pg_id INTEGER NOT NULL,
             room_type TEXT NOT NULL,
             sharing_count INTEGER NOT NULL,
-            ac_type TEXT NOT NULL CHECK(ac_type IN ('ac', 'non_ac', 'both')),
-            bathroom_type TEXT NOT NULL CHECK(bathroom_type IN ('attached', 'common', 'both')),
-            monthly_rent INTEGER NOT NULL,
+            ac_type TEXT NOT NULL CHECK(ac_type IN ('ac', 'non_ac', 'both', 'not_disclosed')),
+            bathroom_type TEXT NOT NULL CHECK(bathroom_type IN ('attached', 'common', 'both', 'not_disclosed')),
+            monthly_rent INTEGER,
             total_beds INTEGER,
             available_beds INTEGER,
             availability_status TEXT NOT NULL DEFAULT 'not_disclosed',
@@ -276,6 +362,93 @@ def init_schema(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (pg_id, amenity_slug),
             FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE,
             FOREIGN KEY (amenity_slug) REFERENCES amenities(slug) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS pg_field_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER NOT NULL,
+            field_name TEXT NOT NULL,
+            source_name TEXT NOT NULL,
+            source_url TEXT,
+            confidence TEXT NOT NULL DEFAULT 'source'
+                CHECK(confidence IN ('source', 'inferred_from_name', 'owner', 'admin_verified')),
+            fetched_at TEXT NOT NULL,
+            UNIQUE(pg_id, field_name),
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS ingestion_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_name TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'failed')),
+            fetched_count INTEGER NOT NULL DEFAULT 0,
+            imported_count INTEGER NOT NULL DEFAULT 0,
+            updated_count INTEGER NOT NULL DEFAULT 0,
+            skipped_duplicates INTEGER NOT NULL DEFAULT 0,
+            rejected_non_bengaluru INTEGER NOT NULL DEFAULT 0,
+            rejected_invalid INTEGER NOT NULL DEFAULT 0,
+            notes TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS property_contacts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER NOT NULL,
+            contact_type TEXT NOT NULL CHECK(contact_type IN ('phone', 'whatsapp', 'email', 'website')),
+            value TEXT NOT NULL,
+            label TEXT,
+            source_name TEXT,
+            source_url TEXT,
+            confirmation_status TEXT NOT NULL DEFAULT 'unconfirmed'
+                CHECK(confirmation_status IN ('unconfirmed', 'confirmed', 'rejected')),
+            confirmed_at TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(pg_id, contact_type, value),
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS verification_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER NOT NULL,
+            verification_status TEXT NOT NULL
+                CHECK(verification_status IN ('source_listed', 'owner_confirmed', 'physically_verified', 'needs_update', 'pending_review', 'rejected')),
+            method TEXT,
+            evidence TEXT,
+            admin_notes TEXT,
+            verified_by_user_id INTEGER,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE,
+            FOREIGN KEY (verified_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS property_images (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER NOT NULL,
+            image_url TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'general'
+                CHECK(category IN ('general', 'room', 'bathroom', 'exterior', 'common_area', 'dining')),
+            rights_status TEXT NOT NULL DEFAULT 'unverified'
+                CHECK(rights_status IN ('owner_submitted', 'licensed', 'illustrative', 'unverified')),
+            source_name TEXT,
+            attribution TEXT,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS owner_submissions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER,
+            owner_user_id INTEGER,
+            payload_json TEXT NOT NULL,
+            approval_status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(approval_status IN ('pending', 'approved', 'rejected', 'changes_requested')),
+            admin_notes TEXT,
+            submitted_at TEXT NOT NULL,
+            reviewed_at TEXT,
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE SET NULL,
+            FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE SET NULL
         );
 
         CREATE TABLE IF NOT EXISTS favorites (
@@ -336,13 +509,321 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_pgs_city_locality ON pgs(city, locality);
         CREATE INDEX IF NOT EXISTS idx_pgs_gender ON pgs(gender_category);
         CREATE INDEX IF NOT EXISTS idx_pgs_approval ON pgs(approval_status);
+        CREATE INDEX IF NOT EXISTS idx_pgs_verification ON pgs(verification_status);
+        CREATE INDEX IF NOT EXISTS idx_pgs_source ON pgs(source_name);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pgs_source_ext_unique
+            ON pgs(source_external_id) WHERE source_external_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_pg_rooms_pg ON pg_rooms(pg_id);
+        CREATE INDEX IF NOT EXISTS idx_pg_field_sources_pg ON pg_field_sources(pg_id);
         CREATE INDEX IF NOT EXISTS idx_reviews_pg ON reviews(pg_id, status);
         CREATE INDEX IF NOT EXISTS idx_landmarks_city ON landmarks(city, type);
         CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_requests(phone, created_at);
         """
     )
     conn.commit()
+
+
+def migrate_schema(conn: sqlite3.Connection) -> None:
+    """Safely upgrade older existing SQLite DBs without losing records."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(pgs)").fetchall()}
+    additions = [
+        ("source_name", "TEXT"),
+        ("source_url", "TEXT"),
+        ("source_external_id", "TEXT"),
+        ("source_last_checked_at", "TEXT"),
+        ("license_attribution", "TEXT"),
+        ("owner_confirmation_status", "TEXT NOT NULL DEFAULT 'unconfirmed'"),
+        ("geo_validated", "INTEGER NOT NULL DEFAULT 0"),
+        ("geo_validation_note", "TEXT"),
+        ("photo_rights_note", "TEXT"),
+        ("postal_code", "TEXT"),
+        ("nearby_landmark", "TEXT"),
+        ("audience_type", "TEXT NOT NULL DEFAULT 'not_disclosed'"),
+        ("owner_confirmed_at", "TEXT"),
+        ("merged_into_pg_id", "INTEGER"),
+        ("distance_from_ait_km", "REAL"),
+        ("ait_walking_distance_km", "REAL"),
+        ("ait_walking_duration_min", "INTEGER"),
+        ("ait_driving_distance_km", "REAL"),
+        ("ait_driving_duration_min", "INTEGER"),
+        ("ait_route_source", "TEXT"),
+        ("ait_route_checked_at", "TEXT"),
+        ("near_ait", "INTEGER NOT NULL DEFAULT 0"),
+    ]
+    for col, spec in additions:
+        if col not in cols:
+            conn.execute(f"ALTER TABLE pgs ADD COLUMN {col} {spec}")
+
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_pgs_near_ait ON pgs(near_ait, distance_from_ait_km)")
+
+    # Backfill accurate straight-line Haversine distance from AIT Soladevanahalli where missing
+    missing_ait = conn.execute(
+        "SELECT id, lat, lng FROM pgs WHERE distance_from_ait_km IS NULL AND lat IS NOT NULL AND lng IS NOT NULL"
+    ).fetchall()
+    for r in missing_ait:
+        d = distance_from_ait_km(r["lat"], r["lng"])
+        if d is not None:
+            conn.execute(
+                "UPDATE pgs SET distance_from_ait_km = ?, near_ait = ? WHERE id = ?",
+                (d, 1 if d <= AIT_RADIUS_KM else 0, r["id"]),
+            )
+
+    # Ensure unique index exists after adding column
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pgs_source_ext_unique
+            ON pgs(source_external_id) WHERE source_external_id IS NOT NULL
+        """
+    )
+
+    # Check if legacy CHECK constraints block new verification statuses or gender 'not_disclosed'
+    table_sql_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='pgs'").fetchone()
+    table_sql = (table_sql_row["sql"] if table_sql_row else "") or ""
+    ver_check = re.search(r"verification_status\s+IN\s*\(([^)]+)\)", table_sql, re.IGNORECASE)
+    gen_check = re.search(r"gender_category\s+IN\s*\(([^)]+)\)", table_sql, re.IGNORECASE)
+    needs_rebuild = (
+        (ver_check is None)
+        or ("'source_listed'" not in ver_check.group(1))
+        or ("'rejected'" not in ver_check.group(1))
+        or (gen_check is None)
+        or ("'not_disclosed'" not in gen_check.group(1))
+        or ("'deactivated'" not in table_sql)
+    )
+
+    if needs_rebuild:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE pgs_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    slug TEXT NOT NULL UNIQUE,
+                    owner_id INTEGER,
+                    name TEXT NOT NULL,
+                    city TEXT NOT NULL DEFAULT 'Bengaluru',
+                    locality TEXT NOT NULL,
+                    address TEXT,
+                    lat REAL NOT NULL,
+                    lng REAL NOT NULL,
+                    description TEXT,
+                    gender_category TEXT NOT NULL DEFAULT 'not_disclosed'
+                        CHECK(gender_category IN ('boys', 'girls', 'unisex', 'not_disclosed')),
+                    food_included INTEGER,
+                    food_notes TEXT,
+                    meals_breakfast INTEGER,
+                    meals_lunch INTEGER,
+                    meals_dinner INTEGER,
+                    veg_available INTEGER,
+                    non_veg_available INTEGER,
+                    food_charge_monthly INTEGER,
+                    electricity_charge_type TEXT NOT NULL DEFAULT 'not_disclosed'
+                        CHECK(electricity_charge_type IN ('included', 'fixed', 'metered', 'not_disclosed')),
+                    electricity_charge_monthly INTEGER,
+                    maintenance_monthly INTEGER,
+                    laundry_monthly INTEGER,
+                    other_recurring_label TEXT,
+                    other_recurring_monthly INTEGER,
+                    security_deposit INTEGER,
+                    one_time_charges INTEGER,
+                    one_time_charges_note TEXT,
+                    optional_charges_note TEXT,
+                    furnishing TEXT,
+                    curfew_policy TEXT,
+                    visitor_policy TEXT,
+                    refund_policy TEXT,
+                    rules_text TEXT,
+                    contact_phone TEXT,
+                    contact_whatsapp TEXT,
+                    contact_email TEXT,
+                    official_website TEXT,
+                    source_name TEXT,
+                    source_url TEXT,
+                    source_external_id TEXT,
+                    source_last_checked_at TEXT,
+                    license_attribution TEXT,
+                    owner_confirmation_status TEXT NOT NULL DEFAULT 'unconfirmed'
+                        CHECK(owner_confirmation_status IN ('unconfirmed', 'pending_confirmation', 'owner_confirmed')),
+                    geo_validated INTEGER NOT NULL DEFAULT 0,
+                    geo_validation_note TEXT,
+                    photo_rights_note TEXT,
+                    postal_code TEXT,
+                    nearby_landmark TEXT,
+                    audience_type TEXT NOT NULL DEFAULT 'not_disclosed',
+                    owner_confirmed_at TEXT,
+                    merged_into_pg_id INTEGER,
+                    distance_from_ait_km REAL,
+                    ait_walking_distance_km REAL,
+                    ait_walking_duration_min INTEGER,
+                    ait_driving_distance_km REAL,
+                    ait_driving_duration_min INTEGER,
+                    ait_route_source TEXT,
+                    ait_route_checked_at TEXT,
+                    near_ait INTEGER NOT NULL DEFAULT 0,
+                    is_demo INTEGER NOT NULL DEFAULT 0,
+                    is_featured INTEGER NOT NULL DEFAULT 0,
+                    featured_label TEXT,
+                    verification_status TEXT NOT NULL DEFAULT 'pending_review'
+                        CHECK(verification_status IN ('source_listed', 'owner_confirmed', 'physically_verified', 'needs_update', 'pending_review', 'rejected')),
+                    verification_notes TEXT,
+                    approval_status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(approval_status IN ('approved', 'pending', 'rejected', 'suspended', 'deactivated')),
+                    verified_at TEXT,
+                    images_json TEXT NOT NULL DEFAULT '[]',
+                    last_updated_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE SET NULL
+                )
+                """
+            )
+            old_rows = conn.execute("SELECT * FROM pgs").fetchall()
+            for r in old_rows:
+                d = dict(r)
+                vs = LEGACY_VERIFICATION_MAP.get(d.get("verification_status"), d.get("verification_status"))
+                if vs not in VERIFICATION_STATUSES:
+                    vs = "pending_review"
+                ap = d.get("approval_status")
+                if ap not in APPROVAL_STATUSES:
+                    ap = "pending"
+                gc = d.get("gender_category")
+                if gc not in GENDER_CATEGORIES:
+                    gc = "not_disclosed"
+                ocs = d.get("owner_confirmation_status") or ("owner_confirmed" if vs in ("owner_confirmed", "physically_verified") else "unconfirmed")
+                if ocs not in OWNER_CONFIRMATION_STATUSES:
+                    ocs = "unconfirmed"
+                conn.execute(
+                    """
+                    INSERT INTO pgs_new (
+                        id, slug, owner_id, name, city, locality, address, lat, lng, description,
+                        gender_category, food_included, food_notes,
+                        meals_breakfast, meals_lunch, meals_dinner, veg_available, non_veg_available,
+                        food_charge_monthly, electricity_charge_type, electricity_charge_monthly,
+                        maintenance_monthly, laundry_monthly, other_recurring_label, other_recurring_monthly,
+                        security_deposit, one_time_charges, one_time_charges_note, optional_charges_note,
+                        furnishing, curfew_policy, visitor_policy, refund_policy, rules_text,
+                        contact_phone, contact_whatsapp, contact_email, official_website,
+                        source_name, source_url, source_external_id, source_last_checked_at,
+                        license_attribution, owner_confirmation_status, geo_validated, geo_validation_note,
+                        photo_rights_note, postal_code, nearby_landmark, audience_type,
+                        owner_confirmed_at, merged_into_pg_id, distance_from_ait_km,
+                        ait_walking_distance_km, ait_walking_duration_min, ait_driving_distance_km,
+                        ait_driving_duration_min, ait_route_source, ait_route_checked_at, near_ait,
+                        is_demo, is_featured, featured_label,
+                        verification_status, verification_notes, approval_status, verified_at,
+                        images_json, last_updated_at, created_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?
+                    )
+                    """,
+                    (
+                        d["id"], d["slug"], d.get("owner_id"), d["name"], d.get("city") or "Bengaluru",
+                        d["locality"], d.get("address"), d["lat"], d["lng"], d.get("description"),
+                        gc, d.get("food_included"), d.get("food_notes"),
+                        d.get("meals_breakfast"), d.get("meals_lunch"), d.get("meals_dinner"),
+                        d.get("veg_available"), d.get("non_veg_available"),
+                        d.get("food_charge_monthly"), d.get("electricity_charge_type") or "not_disclosed",
+                        d.get("electricity_charge_monthly"), d.get("maintenance_monthly"),
+                        d.get("laundry_monthly"), d.get("other_recurring_label"),
+                        d.get("other_recurring_monthly"), d.get("security_deposit"),
+                        d.get("one_time_charges"), d.get("one_time_charges_note"),
+                        d.get("optional_charges_note"), d.get("furnishing"),
+                        d.get("curfew_policy"), d.get("visitor_policy"), d.get("refund_policy"),
+                        d.get("rules_text"), d.get("contact_phone"), d.get("contact_whatsapp"),
+                        d.get("contact_email"), d.get("official_website"),
+                        d.get("source_name"), d.get("source_url"), d.get("source_external_id"),
+                        d.get("source_last_checked_at"), d.get("license_attribution"), ocs,
+                        int(d.get("geo_validated") or 0), d.get("geo_validation_note"),
+                        d.get("photo_rights_note"), d.get("postal_code"), d.get("nearby_landmark"),
+                        d.get("audience_type") or "not_disclosed", d.get("owner_confirmed_at"),
+                        d.get("merged_into_pg_id"), d.get("distance_from_ait_km"),
+                        d.get("ait_walking_distance_km"), d.get("ait_walking_duration_min"),
+                        d.get("ait_driving_distance_km"), d.get("ait_driving_duration_min"),
+                        d.get("ait_route_source"), d.get("ait_route_checked_at"),
+                        int(d.get("near_ait") or 0), int(d.get("is_demo") or 0),
+                        int(d.get("is_featured") or 0), d.get("featured_label"),
+                        vs, d.get("verification_notes"), ap, d.get("verified_at"),
+                        d.get("images_json") or "[]", d["last_updated_at"], d["created_at"],
+                    ),
+                )
+            conn.execute("DROP TABLE pgs")
+            conn.execute("ALTER TABLE pgs_new RENAME TO pgs")
+            conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_pgs_city_locality ON pgs(city, locality);
+                CREATE INDEX IF NOT EXISTS idx_pgs_gender ON pgs(gender_category);
+                CREATE INDEX IF NOT EXISTS idx_pgs_approval ON pgs(approval_status);
+                CREATE INDEX IF NOT EXISTS idx_pgs_verification ON pgs(verification_status);
+                CREATE INDEX IF NOT EXISTS idx_pgs_source ON pgs(source_name);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_pgs_source_ext_unique
+                    ON pgs(source_external_id) WHERE source_external_id IS NOT NULL;
+                """
+            )
+            conn.commit()
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+
+    conn.commit()
+
+
+def record_field_sources(
+    conn: sqlite3.Connection,
+    pg_id: int,
+    fields: dict[str, tuple[str, str | None, str]],
+    fetched_at: str | None = None,
+) -> None:
+    """
+    Record provenance for individual PG fields.
+    fields: { field_name: (source_name, source_url, confidence) }
+    """
+    ts = fetched_at or utc_now_iso()
+    for field_name, (source_name, source_url, confidence) in fields.items():
+        if confidence not in ("source", "inferred_from_name", "owner", "admin_verified"):
+            confidence = "source"
+        conn.execute(
+            """
+            INSERT INTO pg_field_sources (pg_id, field_name, source_name, source_url, confidence, fetched_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(pg_id, field_name) DO UPDATE SET
+                source_name = excluded.source_name,
+                source_url = excluded.source_url,
+                confidence = excluded.confidence,
+                fetched_at = excluded.fetched_at
+            """,
+            (pg_id, field_name, source_name, source_url, confidence, ts),
+        )
+
+
+def purge_demo_data(conn: sqlite3.Connection) -> dict[str, int]:
+    """Remove all illustrative demo listings, demo reviews, and fake locality estimates."""
+    pg_del = conn.execute("DELETE FROM pgs WHERE is_demo = 1").rowcount
+    rv_del = conn.execute("DELETE FROM reviews WHERE is_demo = 1").rowcount
+    lm_del = conn.execute("DELETE FROM landmarks WHERE is_demo = 1").rowcount
+    conn.execute(
+        """
+        UPDATE localities
+        SET avg_single_est = NULL,
+            avg_double_est = NULL,
+            avg_triple_est = NULL,
+            data_source_note = 'Computed only from real disclosed listings; Not disclosed when insufficient data exists.',
+            is_demo = 0
+        WHERE is_demo = 1
+        """
+    )
+    conn.commit()
+    return {"pgs_removed": pg_del, "reviews_removed": rv_del, "landmarks_removed": lm_del}
 
 
 def sharing_display_label(count: int | None) -> str:
@@ -587,24 +1068,137 @@ def compute_pricing(pg: dict[str, Any], rooms: list[dict[str, Any]], selected_sh
     }
 
 
-def seed_database(conn: sqlite3.Connection) -> None:
-    """Populate schema with clearly labeled demo data on first run only."""
-    existing_amenities = conn.execute("SELECT COUNT(*) FROM amenities").fetchone()[0]
-    if existing_amenities == 0:
-        conn.executemany(
-            "INSERT OR IGNORE INTO amenities (slug, label, category, icon, active) VALUES (?, ?, ?, ?, 1)",
-            AMENITY_SEED,
+def add_property_contact(
+    conn: sqlite3.Connection,
+    pg_id: int,
+    contact_type: str,
+    value: str,
+    *,
+    label: str | None = None,
+    source_name: str | None = None,
+    source_url: str | None = None,
+    confirmation_status: str = "unconfirmed",
+) -> None:
+    clean_val = (value or "").strip()
+    if not clean_val or contact_type not in ("phone", "whatsapp", "email", "website"):
+        return
+    if confirmation_status not in ("unconfirmed", "confirmed", "rejected"):
+        confirmation_status = "unconfirmed"
+    now = utc_now_iso()
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO property_contacts
+            (pg_id, contact_type, value, label, source_name, source_url, confirmation_status, confirmed_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (pg_id, contact_type, clean_val, label, source_name, source_url, confirmation_status, now if confirmation_status == "confirmed" else None, now),
+    )
+
+
+def log_verification_record(
+    conn: sqlite3.Connection,
+    pg_id: int,
+    verification_status: str,
+    *,
+    method: str | None = None,
+    evidence: str | None = None,
+    admin_notes: str | None = None,
+    verified_by_user_id: int | None = None,
+) -> None:
+    if verification_status not in VERIFICATION_STATUSES:
+        return
+    conn.execute(
+        """
+        INSERT INTO verification_records (pg_id, verification_status, method, evidence, admin_notes, verified_by_user_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (pg_id, verification_status, method, evidence, admin_notes, verified_by_user_id, utc_now_iso()),
+    )
+
+
+def seed_reference_data(conn: sqlite3.Connection) -> None:
+    """Seed amenities, real Bengaluru localities, and real Bengaluru landmarks (never fake PGs)."""
+    conn.executemany(
+        "INSERT OR IGNORE INTO amenities (slug, label, category, icon, active) VALUES (?, ?, ?, ?, 1)",
+        AMENITY_SEED,
+    )
+
+    real_note = "Averages computed only from real disclosed listings; 'Not disclosed' when insufficient data exists."
+    for name, lat, lng, desc in BENGALURU_LOCALITIES:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO localities
+                (city, name, lat, lng, avg_single_est, avg_double_est, avg_triple_est, description, data_source_note, is_demo)
+            VALUES ('Bengaluru', ?, ?, ?, NULL, NULL, NULL, ?, ?, 0)
+            """,
+            (name, lat, lng, desc, real_note),
         )
+
+    # Always ensure authoritative AIT (Soladevanahalli) landmark exists with exact OSM coordinates
+    ait_row = conn.execute(
+        "SELECT id FROM landmarks WHERE city='Bengaluru' AND name = ?",
+        (AIT_CAMPUS_FULL_NAME,),
+    ).fetchone()
+    if not ait_row:
+        conn.execute(
+            """
+            INSERT INTO landmarks (city, name, type, locality, lat, lng, is_demo)
+            VALUES ('Bengaluru', ?, 'college', 'Soladevanahalli', ?, ?, 0)
+            """,
+            (AIT_CAMPUS_FULL_NAME, AIT_CAMPUS_LAT, AIT_CAMPUS_LNG),
+        )
+
+    existing_lms = conn.execute("SELECT COUNT(*) FROM landmarks WHERE is_demo = 0").fetchone()[0]
+    if existing_lms <= 1:
+        for name, lm_type, locality, lat, lng in BENGALURU_LANDMARKS:
+            if not conn.execute("SELECT 1 FROM landmarks WHERE city='Bengaluru' AND name=?", (name,)).fetchone():
+                conn.execute(
+                    """
+                    INSERT INTO landmarks (city, name, type, locality, lat, lng, is_demo)
+                    VALUES ('Bengaluru', ?, ?, ?, ?, ?, 0)
+                    """,
+                    (name, lm_type, locality, lat, lng),
+                )
+
+    # Optional production admin bootstrap from environment variables (never hardcoded password)
+    admin_email = os.environ.get("ADMIN_EMAIL", "").strip().lower()
+    admin_pw = os.environ.get("ADMIN_PASSWORD", "").strip()
+    if admin_email and len(admin_pw) >= 8:
+        if not conn.execute("SELECT 1 FROM users WHERE LOWER(email) = ?", (admin_email,)).fetchone():
+            pw_hash, salt = hash_password(admin_pw)
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO users (name, email, password_hash, password_salt, role, email_verified, phone_verified, city, preferences_json, status, created_at, updated_at)
+                VALUES ('Namma Stay Admin', ?, ?, ?, 'admin', 1, 0, 'Bengaluru', '{}', 'active', ?, ?)
+                """,
+                (admin_email, pw_hash, salt, now, now),
+            )
+
+    conn.commit()
+
+
+def seed_database(conn: sqlite3.Connection, *, include_demo: bool | None = None) -> None:
+    """
+    Always seeds real Bengaluru reference data.
+    Seeds illustrative demo PGs & accounts ONLY when DEMO_MODE=true (or include_demo=True).
+    """
+    seed_reference_data(conn)
+
+    if include_demo is None:
+        include_demo = os.environ.get("DEMO_MODE", "false").lower() == "true"
+
+    if not include_demo:
+        return
 
     existing_pgs = conn.execute("SELECT COUNT(*) FROM pgs").fetchone()[0]
     if existing_pgs > 0:
-        conn.commit()
         return
 
     now = utc_now_iso()
     days_ago = lambda d: (datetime.now(timezone.utc) - timedelta(days=d)).replace(microsecond=0).isoformat()
 
-    # Demo accounts (clearly documented sandbox credentials)
+    # Demo accounts (only created when DEMO_MODE=true)
     demo_users = [
         ("Priya Nair (Demo)", "priya.demo@nammastay.example", "+919000000011", "DemoPass#123", "user", 1, 1),
         ("Arjun Rao (Demo Owner)", "owner.demo@nammastay.example", "+919000000022", "OwnerPass#123", "owner", 1, 1),
@@ -612,6 +1206,10 @@ def seed_database(conn: sqlite3.Connection) -> None:
     ]
     user_ids: dict[str, int] = {}
     for name, email, phone, pw, role, ev, pv in demo_users:
+        row = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
+        if row:
+            user_ids[role] = row["id"]
+            continue
         pw_hash, salt = hash_password(pw)
         cur = conn.execute(
             """
@@ -619,84 +1217,28 @@ def seed_database(conn: sqlite3.Connection) -> None:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Bengaluru', ?, 'active', ?, ?)
             """,
             (
-                name,
-                email,
-                phone,
-                pw_hash,
-                salt,
-                role,
-                ev,
-                pv,
+                name, email, phone, pw_hash, salt, role, ev, pv,
                 json.dumps({"preferred_city": "Bengaluru", "demo_account": True}),
-                days_ago(30),
-                now,
+                days_ago(30), now,
             ),
         )
         user_ids[role] = cur.lastrowid
 
     owner_id = user_ids["owner"]
 
-    # Localities (clearly marked illustrative demo estimates)
-    note = "Illustrative demo estimate only — not derived from live market transactions."
-    localities = [
-        ("Bengaluru", "Koramangala", 12.9352, 77.6245, 16500, 11200, 8400, "Popular hub for startups, cafes, and Christ University students.", note),
-        ("Bengaluru", "Indiranagar", 12.9784, 77.6408, 18500, 12500, 9200, "Connected via Purple Line Metro; favoured by working professionals.", note),
-        ("Bengaluru", "HSR Layout", 12.9116, 77.6389, 15000, 10200, 7800, "Quiet residential sectors close to Silk Board and Outer Ring Road.", note),
-        ("Bengaluru", "BTM Layout", 12.9166, 77.6101, 12800, 8800, 6800, "Budget-friendly locality popular with students and early-career professionals.", note),
-        ("Bengaluru", "Electronic City", 12.8456, 77.6603, 11500, 8000, 6200, "Major IT corridor with Phase 1 & Phase 2 tech parks.", note),
-        ("Bengaluru", "Whitefield", 12.9698, 77.7499, 14500, 9600, 7200, "ITPL corridor with Purple Line Metro extension access.", note),
-        ("Bengaluru", "Jayanagar", 12.9299, 77.5838, 13800, 9400, 7200, "Green, established residential neighbourhood with Green Line Metro.", note),
-        ("Bengaluru", "Hebbal", 13.0358, 77.5970, 14000, 9500, 7100, "North Bengaluru corridor near Manyata Tech Park.", note),
-    ]
-    conn.executemany(
-        """
-        INSERT OR IGNORE INTO localities (city, name, lat, lng, avg_single_est, avg_double_est, avg_triple_est, description, data_source_note, is_demo)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-        """,
-        localities,
-    )
-
-    # Landmarks (colleges, offices, metro, hospitals, markets)
-    landmarks = [
-        ("Bengaluru", "Christ University (Central Campus)", "college", "Koramangala", 12.9344, 77.6062),
-        ("Bengaluru", "RV College of Engineering Area", "college", "Jayanagar", 12.9237, 77.4987),
-        ("Bengaluru", "IIIT-B Campus (Electronic City)", "college", "Electronic City", 12.8449, 77.6632),
-        ("Bengaluru", "NMIMS Bengaluru (Koramangala)", "college", "Koramangala", 12.9380, 77.6215),
-        ("Bengaluru", "Jain University (Jayanagar)", "college", "Jayanagar", 12.9288, 77.5938),
-        ("Bengaluru", "Indiranagar Metro Station", "metro", "Indiranagar", 12.9784, 77.6386),
-        ("Bengaluru", "Jayanagar Metro Station", "metro", "Jayanagar", 12.9295, 77.5801),
-        ("Bengaluru", "Whitefield (Kadugodi) Metro", "metro", "Whitefield", 12.9854, 77.7460),
-        ("Bengaluru", "Rashtreeya Vidyalaya Road Metro", "metro", "Jayanagar", 12.9212, 77.5801),
-        ("Bengaluru", "Manyata Tech Park", "office", "Hebbal", 13.0457, 77.6203),
-        ("Bengaluru", "ITPL / International Tech Park", "office", "Whitefield", 12.9850, 77.7365),
-        ("Bengaluru", "Infosys Campus (E-City Phase 1)", "office", "Electronic City", 12.8498, 77.6634),
-        ("Bengaluru", "RMZ Ecoworld Corridor (Bellandur)", "office", "HSR Layout", 12.9213, 77.6812),
-        ("Bengaluru", "Sony World Signal Business Hub", "office", "Koramangala", 12.9367, 77.6285),
-        ("Bengaluru", "St. John's Hospital", "hospital", "Koramangala", 12.9298, 77.6205),
-        ("Bengaluru", "Manipal Hospital (HAL Airport Rd)", "hospital", "Indiranagar", 12.9592, 77.6480),
-        ("Bengaluru", "HSR BDA Complex Market", "market", "HSR Layout", 12.9121, 77.6386),
-    ]
-    conn.executemany(
-        """
-        INSERT INTO landmarks (city, name, type, locality, lat, lng, is_demo)
-        VALUES (?, ?, ?, ?, ?, ?, 1)
-        """,
-        landmarks,
-    )
-
+    # Clearly labeled illustrative demo records (development DEMO_MODE only)
     demo_pgs = [
         {
             "slug": "banyan-courtyard-coliving-demo",
             "name": "Banyan Courtyard Co-Living (Demo)",
-            "city": "Bengaluru",
             "locality": "Koramangala",
-            "address": "Demo Address: 4th Block, Near 80ft Road, Koramangala, Bengaluru (Illustrative listing)",
+            "address": "Demo Address: 4th Block, Koramangala, Bengaluru (Illustrative only)",
             "lat": 12.9362,
             "lng": 77.6254,
-            "description": "Illustrative demo co-living residence showcasing full transparent monthly cost disclosure. Designed around quiet study corners, high-speed Wi-Fi, and walkable access to Koramangala offices and colleges.",
+            "description": "Illustrative demo co-living residence showcasing full transparent monthly cost disclosure.",
             "gender_category": "unisex",
             "food_included": 1,
-            "food_notes": "Homestyle breakfast & dinner daily; lunch packed on weekdays (demo schedule).",
+            "food_notes": "Homestyle breakfast & dinner daily (demo schedule).",
             "meals_breakfast": 1, "meals_lunch": 1, "meals_dinner": 1,
             "veg_available": 1, "non_veg_available": 1,
             "food_charge_monthly": 0,
@@ -704,21 +1246,19 @@ def seed_database(conn: sqlite3.Connection) -> None:
             "electricity_charge_monthly": 600,
             "maintenance_monthly": 500,
             "laundry_monthly": 0,
-            "other_recurring_label": None,
-            "other_recurring_monthly": None,
             "security_deposit": 25000,
             "one_time_charges": 1000,
-            "one_time_charges_note": "One-time onboarding & key card fee (demo).",
-            "optional_charges_note": "Dedicated covered car parking ₹1,500/mo (optional). AC upgrade varies by room.",
-            "furnishing": "Fully furnished (bed, mattress, wardrobe, study desk, chair)",
-            "curfew_policy": "No curfew for residents; biometric entry after 11:00 PM.",
-            "visitor_policy": "Day visitors allowed in common lounge until 8:00 PM with reception entry.",
-            "refund_policy": "30-day prior notice required; deposit refunded within 15 working days (demo policy).",
-            "rules_text": "No smoking inside rooms. Quiet hours 11:00 PM – 6:30 AM. Guests must register at front desk.",
+            "one_time_charges_note": "One-time onboarding fee (demo).",
+            "optional_charges_note": "Optional car parking ₹1,500/mo (demo).",
+            "furnishing": "Fully furnished (demo)",
+            "curfew_policy": "No curfew (demo).",
+            "visitor_policy": "Day visitors in lobby until 8:00 PM (demo).",
+            "refund_policy": "30-day notice period (demo).",
+            "rules_text": "Quiet hours 11 PM – 6:30 AM (demo).",
             "is_featured": 1,
-            "featured_label": "Demo Featured Preview",
-            "verification_status": "verified",
-            "verification_notes": "DEMO PREVIEW ONLY — Illustrates how a completed verification badge and notes appear on a real Namma Stay listing.",
+            "featured_label": "Demo Sample",
+            "verification_status": "physically_verified",
+            "verification_notes": "DEMO PREVIEW ONLY — Illustrates how a Physically Verified badge looks on a real listing.",
             "approval_status": "approved",
             "verified_at": days_ago(3),
             "last_updated_at": days_ago(2),
@@ -730,21 +1270,20 @@ def seed_database(conn: sqlite3.Connection) -> None:
                 ("Triple Sharing (Non-AC)", 3, "non_ac", "common", 8200, 18, 3, "Demo availability"),
             ],
             "reviews": [
-                ("Kavya M. (Demo Sample)", 4.6, 4.8, 4.2, 4.9, 4.5, 4.7, 4.5, "Sample demo review illustrating how category-wise resident feedback is structured. Real resident reviews will replace demo data after launch.", "8 months (demo)"),
+                ("Kavya M. (Demo Sample)", 4.6, 4.8, 4.2, 4.9, 4.5, 4.7, 4.5, "Sample demo review illustrating category-wise resident ratings.", "8 months (demo)"),
             ],
         },
         {
             "slug": "palm-grove-womens-pg-demo",
             "name": "Palm Grove Women's PG (Demo)",
-            "city": "Bengaluru",
             "locality": "Indiranagar",
-            "address": "Demo Address: 12th Main Corridor, Near Metro, Indiranagar, Bengaluru (Illustrative listing)",
+            "address": "Demo Address: 12th Main, Indiranagar, Bengaluru (Illustrative only)",
             "lat": 12.9765,
             "lng": 77.6416,
-            "description": "Illustrative demo girls' PG close to Indiranagar Purple Line Metro. Focuses on 24×7 security, CCTV coverage, vegetarian meals, and well-lit residential access.",
+            "description": "Illustrative demo girls' PG close to Indiranagar Metro.",
             "gender_category": "girls",
             "food_included": 1,
-            "food_notes": "Pure vegetarian South & North Indian menu; Sunday special lunch (demo).",
+            "food_notes": "Pure vegetarian menu (demo).",
             "meals_breakfast": 1, "meals_lunch": 0, "meals_dinner": 1,
             "veg_available": 1, "non_veg_available": 0,
             "food_charge_monthly": 0,
@@ -752,259 +1291,66 @@ def seed_database(conn: sqlite3.Connection) -> None:
             "electricity_charge_monthly": 0,
             "maintenance_monthly": 0,
             "laundry_monthly": 400,
-            "other_recurring_label": None,
-            "other_recurring_monthly": None,
             "security_deposit": 20000,
             "one_time_charges": 0,
-            "one_time_charges_note": "No onboarding fee disclosed (demo).",
-            "optional_charges_note": "Optional weekday lunch tiffin ₹1,800/mo.",
-            "furnishing": "Fully furnished with individual cupboards and bedside lamp",
-            "curfew_policy": "10:30 PM gate entry; late entry with prior warden intimation.",
-            "visitor_policy": "Female guests allowed in common area only; no overnight visitors.",
-            "refund_policy": "One calendar month notice period (demo policy).",
-            "rules_text": "Strict vegetarian kitchen. Respect quiet study hours after 10:30 PM.",
+            "one_time_charges_note": "None (demo).",
+            "optional_charges_note": "Optional lunch ₹1,800/mo (demo).",
+            "furnishing": "Fully furnished (demo)",
+            "curfew_policy": "10:30 PM gate entry (demo).",
+            "visitor_policy": "Female guests in lounge (demo).",
+            "refund_policy": "30-day notice period (demo).",
+            "rules_text": "Vegetarian kitchen (demo).",
             "is_featured": 0,
             "featured_label": None,
-            "verification_status": "owner_provided",
-            "verification_notes": "Demo sample: Details entered by owner; physical verification visit not yet completed.",
+            "verification_status": "owner_confirmed",
+            "verification_notes": "Demo sample: Owner Confirmed status preview.",
             "approval_status": "approved",
             "verified_at": None,
             "last_updated_at": days_ago(5),
-            "images": ["/images/pg-double-room.jpg", "/images/pg-common-area.jpg", "/images/pg-building-exterior.jpg"],
+            "images": ["/images/pg-double-room.jpg", "/images/pg-common-area.jpg"],
             "amenities": ["wifi", "washing_machine", "power_backup", "housekeeping", "cctv", "security", "attached_bathroom", "drinking_water", "lift", "common_area"],
             "rooms": [
                 ("Single Occupancy (Non-AC)", 1, "non_ac", "attached", 16000, 6, 1, "Demo availability"),
                 ("Double Sharing (Non-AC)", 2, "non_ac", "attached", 11800, 20, 4, "Demo availability"),
-                ("Triple Sharing (Non-AC)", 3, "non_ac", "common", 9000, 12, 2, "Demo availability"),
-            ],
-            "reviews": [
-                ("Ananya S. (Demo Sample)", 4.4, 4.6, 4.0, 4.9, 4.3, 4.3, 4.2, "Sample demo review showing safety, food, and value rating breakdowns. Not a real verified review.", "6 months (demo)"),
-            ],
-        },
-        {
-            "slug": "lakeview-mens-residency-demo",
-            "name": "Lakeview Men's Residency (Demo)",
-            "city": "Bengaluru",
-            "locality": "HSR Layout",
-            "address": "Demo Address: Sector 2, Near Agara Lake Link Road, HSR Layout, Bengaluru (Illustrative listing)",
-            "lat": 12.9128,
-            "lng": 77.6435,
-            "description": "Illustrative demo boys' PG demonstrating partial pricing transparency — electricity is billed as per meter and laundry pricing is marked 'Not disclosed'.",
-            "gender_category": "boys",
-            "food_included": 1,
-            "food_notes": "Breakfast & dinner on weekdays; 3 meals on weekends (demo).",
-            "meals_breakfast": 1, "meals_lunch": 0, "meals_dinner": 1,
-            "veg_available": 1, "non_veg_available": 1,
-            "food_charge_monthly": 0,
-            "electricity_charge_type": "metered",
-            "electricity_charge_monthly": None,
-            "maintenance_monthly": 300,
-            "laundry_monthly": None,
-            "other_recurring_label": None,
-            "other_recurring_monthly": None,
-            "security_deposit": 18000,
-            "one_time_charges": None,
-            "one_time_charges_note": "Not disclosed",
-            "optional_charges_note": "Two-wheeler parking included; car parking availability not disclosed.",
-            "furnishing": "Semi-furnished (bed, wardrobe, ceiling fan, study table)",
-            "curfew_policy": "No curfew.",
-            "visitor_policy": "Not disclosed.",
-            "refund_policy": "30-day notice period (demo policy).",
-            "rules_text": "Metered electricity split evenly among room occupants.",
-            "is_featured": 1,
-            "featured_label": "Demo Featured Preview",
-            "verification_status": "owner_provided",
-            "verification_notes": "Demo sample: Missing laundry charge and one-time fee details; owner requested to update.",
-            "approval_status": "approved",
-            "verified_at": None,
-            "last_updated_at": days_ago(9),
-            "images": ["/images/pg-single-room.jpg", "/images/pg-double-room.jpg", "/images/pg-building-exterior.jpg"],
-            "amenities": ["wifi", "parking", "power_backup", "housekeeping", "cctv", "security", "attached_bathroom", "common_bathroom", "drinking_water", "gym"],
-            "rooms": [
-                ("Single Occupancy (Non-AC)", 1, "non_ac", "attached", 13500, 8, 2, "Demo availability"),
-                ("Double Sharing (Non-AC)", 2, "non_ac", "attached", 9200, 22, 6, "Demo availability"),
-                ("Triple Sharing (Non-AC)", 3, "non_ac", "common", 7000, 15, 3, "Demo availability"),
-                ("Four Sharing (Non-AC)", 4, "non_ac", "common", 5900, 16, 4, "Demo availability"),
-            ],
-            "reviews": [],
-        },
-        {
-            "slug": "maple-budget-stays-btm-demo",
-            "name": "Maple Budget Stays BTM (Demo)",
-            "city": "Bengaluru",
-            "locality": "BTM Layout",
-            "address": "Demo Address: Stage 2, 16th Main Area, BTM Layout, Bengaluru (Illustrative listing)",
-            "lat": 12.9145,
-            "lng": 77.6085,
-            "description": "Illustrative student-friendly budget PG in BTM Layout with optional separate food plan so residents can compare rent-only vs total monthly expense fairly.",
-            "gender_category": "boys",
-            "food_included": 0,
-            "food_notes": "Food is optional via in-house mess plan (charged separately).",
-            "meals_breakfast": 1, "meals_lunch": 1, "meals_dinner": 1,
-            "veg_available": 1, "non_veg_available": 0,
-            "food_charge_monthly": 2800,
-            "electricity_charge_type": "fixed",
-            "electricity_charge_monthly": 450,
-            "maintenance_monthly": 250,
-            "laundry_monthly": 300,
-            "other_recurring_label": None,
-            "other_recurring_monthly": None,
-            "security_deposit": 12000,
-            "one_time_charges": 500,
-            "one_time_charges_note": "Registration & ID card fee (demo).",
-            "optional_charges_note": "Self-cooking pantry access available on ground floor.",
-            "furnishing": "Basic furnished (cot, mattress, wall shelf, shared table)",
-            "curfew_policy": "11:00 PM main gate lock; key provided for night-shift residents.",
-            "visitor_policy": "Friends allowed in lobby between 9:00 AM and 8:00 PM.",
-            "refund_policy": "20-day notice period (demo policy).",
-            "rules_text": "No pets. Keep pantry clean after use.",
-            "is_featured": 0,
-            "featured_label": None,
-            "verification_status": "verified",
-            "verification_notes": "DEMO PREVIEW ONLY — Shows how a budget PG with separate food charges displays transparent total cost.",
-            "approval_status": "approved",
-            "verified_at": days_ago(6),
-            "last_updated_at": days_ago(4),
-            "images": ["/images/pg-double-room.jpg", "/images/pg-building-exterior.jpg"],
-            "amenities": ["wifi", "washing_machine", "parking", "drinking_water", "cctv", "common_bathroom", "common_area"],
-            "rooms": [
-                ("Double Sharing (Non-AC)", 2, "non_ac", "common", 6800, 20, 5, "Demo availability"),
-                ("Triple Sharing (Non-AC)", 3, "non_ac", "common", 5600, 18, 7, "Demo availability"),
-                ("Four Sharing (Non-AC)", 4, "non_ac", "common", 4700, 16, 4, "Demo availability"),
-            ],
-            "reviews": [],
-        },
-        {
-            "slug": "veranda-tech-living-ecity-demo",
-            "name": "Veranda Tech Living (Demo)",
-            "city": "Bengaluru",
-            "locality": "Electronic City",
-            "address": "Demo Address: Phase 1, Near Tech Park Ring Road, Electronic City, Bengaluru (Illustrative listing)",
-            "lat": 12.8482,
-            "lng": 77.6612,
-            "description": "Illustrative co-living PG tailored for IT professionals in Electronic City Phase 1. Highlights complete all-inclusive pricing with gym, lift, and backup power.",
-            "gender_category": "unisex",
-            "food_included": 1,
-            "food_notes": "Weekday breakfast & dinner + all 3 meals on Sat/Sun (demo).",
-            "meals_breakfast": 1, "meals_lunch": 1, "meals_dinner": 1,
-            "veg_available": 1, "non_veg_available": 1,
-            "food_charge_monthly": 0,
-            "electricity_charge_type": "included",
-            "electricity_charge_monthly": 0,
-            "maintenance_monthly": 0,
-            "laundry_monthly": 0,
-            "other_recurring_label": None,
-            "other_recurring_monthly": None,
-            "security_deposit": 15000,
-            "one_time_charges": 0,
-            "one_time_charges_note": "Zero move-in fee (demo).",
-            "optional_charges_note": "Covered car parking ₹1,000/mo optional.",
-            "furnishing": "Fully furnished (bed, ergonomic chair, desk, wardrobe, geyser)",
-            "curfew_policy": "No curfew — 24×7 access card entry.",
-            "visitor_policy": "Day visitors allowed till 9:00 PM.",
-            "refund_policy": "30-day notice period; instant refund inspection (demo policy).",
-            "rules_text": "No loud music after 11 PM. Non-smoking building.",
-            "is_featured": 0,
-            "featured_label": None,
-            "verification_status": "verified",
-            "verification_notes": "DEMO PREVIEW ONLY — Demonstrates an all-inclusive pricing card.",
-            "approval_status": "approved",
-            "verified_at": days_ago(1),
-            "last_updated_at": days_ago(1),
-            "images": ["/images/pg-common-area.jpg", "/images/pg-single-room.jpg", "/images/pg-building-exterior.jpg"],
-            "amenities": ["wifi", "ac", "laundry", "washing_machine", "parking", "power_backup", "housekeeping", "cctv", "security", "attached_bathroom", "drinking_water", "lift", "gym", "common_area"],
-            "rooms": [
-                ("Single Occupancy (AC)", 1, "ac", "attached", 12500, 12, 3, "Demo availability"),
-                ("Double Sharing (Non-AC)", 2, "non_ac", "attached", 8200, 30, 8, "Demo availability"),
-                ("Triple Sharing (Non-AC)", 3, "non_ac", "attached", 6400, 24, 6, "Demo availability"),
-            ],
-            "reviews": [],
-        },
-        {
-            "slug": "cypress-womens-suites-whitefield-demo",
-            "name": "Cypress Women's Suites (Demo)",
-            "city": "Bengaluru",
-            "locality": "Whitefield",
-            "address": "Demo Address: Near ITPL Main Road, Whitefield, Bengaluru (Illustrative listing)",
-            "lat": 12.9812,
-            "lng": 77.7392,
-            "description": "Illustrative demo women's PG near ITPL and Whitefield Metro. Demonstrates a listing whose verification is still pending review.",
-            "gender_category": "girls",
-            "food_included": 1,
-            "food_notes": "Breakfast & dinner included; lunch optional (demo).",
-            "meals_breakfast": 1, "meals_lunch": 0, "meals_dinner": 1,
-            "veg_available": 1, "non_veg_available": 1,
-            "food_charge_monthly": 0,
-            "electricity_charge_type": "fixed",
-            "electricity_charge_monthly": 500,
-            "maintenance_monthly": 400,
-            "laundry_monthly": None,
-            "other_recurring_label": None,
-            "other_recurring_monthly": None,
-            "security_deposit": 18000,
-            "one_time_charges": None,
-            "one_time_charges_note": "Not disclosed",
-            "optional_charges_note": "AC room electricity charged separately at actuals.",
-            "furnishing": "Fully furnished",
-            "curfew_policy": "10:30 PM gate timing (flexible for verified night-shift IT employees).",
-            "visitor_policy": "Family visitors welcome in reception lounge.",
-            "refund_policy": "Not disclosed.",
-            "rules_text": "No outsiders inside residential floors.",
-            "is_featured": 0,
-            "featured_label": None,
-            "verification_status": "pending",
-            "verification_notes": "Demo sample: Submitted recently; awaiting Namma Stay document & photo check.",
-            "approval_status": "approved",
-            "verified_at": None,
-            "last_updated_at": days_ago(7),
-            "images": ["/images/pg-single-room.jpg", "/images/pg-common-area.jpg"],
-            "amenities": ["wifi", "ac", "power_backup", "housekeeping", "cctv", "security", "attached_bathroom", "drinking_water", "lift", "common_area"],
-            "rooms": [
-                ("Single Occupancy (AC)", 1, "ac", "attached", 15200, 8, 2, "Demo availability"),
-                ("Double Sharing (AC)", 2, "ac", "attached", 10400, 16, 4, "Demo availability"),
-                ("Triple Sharing (Non-AC)", 3, "non_ac", "attached", 7600, 12, 3, "Demo availability"),
             ],
             "reviews": [],
         },
         {
             "slug": "gulmohar-student-home-jayanagar-demo",
             "name": "Gulmohar Student Home (Demo)",
-            "city": "Bengaluru",
             "locality": "Jayanagar",
-            "address": "Demo Address: 4th Block, Near Metro Station, Jayanagar, Bengaluru (Illustrative listing)",
+            "address": "Demo Address: 4th Block, Jayanagar, Bengaluru (Illustrative only)",
             "lat": 12.9292,
             "lng": 77.5818,
-            "description": "Illustrative quiet residential PG in Jayanagar marked 'Information needs updating' to demonstrate stale-data transparency on Namma Stay.",
+            "description": "Illustrative listing demonstrating 'Needs Update' and missing cost disclosure.",
             "gender_category": "girls",
             "food_included": None,
-            "food_notes": "Food plan pricing and meal schedule need owner confirmation.",
-            "meals_breakfast": 1, "meals_lunch": 0, "meals_dinner": 1,
+            "food_notes": None,
+            "meals_breakfast": None, "meals_lunch": None, "meals_dinner": None,
             "veg_available": 1, "non_veg_available": 0,
             "food_charge_monthly": None,
             "electricity_charge_type": "not_disclosed",
             "electricity_charge_monthly": None,
             "maintenance_monthly": None,
             "laundry_monthly": None,
-            "other_recurring_label": None,
-            "other_recurring_monthly": None,
             "security_deposit": 15000,
             "one_time_charges": None,
-            "one_time_charges_note": "Not disclosed",
+            "one_time_charges_note": None,
             "optional_charges_note": None,
-            "furnishing": "Furnished (bed, cupboard, study desk)",
-            "curfew_policy": "9:30 PM curfew (demo — confirm with owner).",
-            "visitor_policy": "Parents & guardians allowed in ground-floor hall.",
-            "refund_policy": "Not disclosed.",
-            "rules_text": "Quiet study environment preferred.",
+            "furnishing": "Furnished (demo)",
+            "curfew_policy": "9:30 PM (demo).",
+            "visitor_policy": "Parents allowed (demo).",
+            "refund_policy": None,
+            "rules_text": None,
             "is_featured": 0,
             "featured_label": None,
             "verification_status": "needs_update",
-            "verification_notes": "Demo sample: Listing has not been refreshed in over 60 days. Recurring charges marked 'Not disclosed'.",
+            "verification_notes": "Demo sample: Missing recurring cost details.",
             "approval_status": "approved",
             "verified_at": None,
             "last_updated_at": days_ago(68),
-            "images": ["/images/pg-building-exterior.jpg", "/images/pg-double-room.jpg"],
-            "amenities": ["wifi", "drinking_water", "cctv", "security", "housekeeping", "common_bathroom"],
+            "images": ["/images/pg-building-exterior.jpg"],
+            "amenities": ["wifi", "drinking_water", "cctv", "security"],
             "rooms": [
                 ("Double Sharing (Non-AC)", 2, "non_ac", "common", 8800, 12, None, "not_disclosed"),
                 ("Triple Sharing (Non-AC)", 3, "non_ac", "common", 6900, 12, None, "not_disclosed"),
@@ -1012,48 +1358,44 @@ def seed_database(conn: sqlite3.Connection) -> None:
             "reviews": [],
         },
         {
-            "slug": "northstar-mens-colive-hebbal-demo",
-            "name": "Northstar Men's Co-Live (Demo)",
-            "city": "Bengaluru",
-            "locality": "Hebbal",
-            "address": "Demo Address: Nagavara, Near Manyata Tech Park Gate 2, Hebbal, Bengaluru (Illustrative listing)",
-            "lat": 13.0432,
-            "lng": 77.6190,
-            "description": "Illustrative PG near Manyata Tech Park suited for working professionals seeking short commutes and transparent all-in monthly budgeting.",
+            "slug": "lakeview-mens-residency-hsr-demo",
+            "name": "Lakeview Men's Residency (Demo)",
+            "locality": "HSR Layout",
+            "address": "Demo Address: Sector 2, HSR Layout, Bengaluru (Illustrative only)",
+            "lat": 12.9128,
+            "lng": 77.6435,
+            "description": "Illustrative demo boys' PG in HSR Layout.",
             "gender_category": "boys",
             "food_included": 1,
-            "food_notes": "North & South Indian menu; breakfast + dinner daily, lunch on weekends (demo).",
+            "food_notes": "Breakfast & dinner (demo).",
             "meals_breakfast": 1, "meals_lunch": 0, "meals_dinner": 1,
             "veg_available": 1, "non_veg_available": 1,
             "food_charge_monthly": 0,
-            "electricity_charge_type": "fixed",
-            "electricity_charge_monthly": 500,
+            "electricity_charge_type": "metered",
+            "electricity_charge_monthly": None,
             "maintenance_monthly": 300,
-            "laundry_monthly": 350,
-            "other_recurring_label": "Water purifier & Wi-Fi upkeep",
-            "other_recurring_monthly": 150,
-            "security_deposit": 16000,
-            "one_time_charges": 500,
-            "one_time_charges_note": "Biometric registration fee (demo).",
-            "optional_charges_note": "Covered bike parking ₹300/mo optional.",
-            "furnishing": "Fully furnished with individual locker & study table",
-            "curfew_policy": "No curfew.",
-            "visitor_policy": "Visitors permitted in common lounge till 8:30 PM.",
-            "refund_policy": "30-day notice period (demo policy).",
-            "rules_text": "Respect common kitchen & gym equipment.",
+            "laundry_monthly": None,
+            "security_deposit": 18000,
+            "one_time_charges": None,
+            "one_time_charges_note": None,
+            "optional_charges_note": None,
+            "furnishing": "Semi-furnished (demo)",
+            "curfew_policy": "No curfew (demo).",
+            "visitor_policy": None,
+            "refund_policy": "30-day notice (demo).",
+            "rules_text": None,
             "is_featured": 0,
             "featured_label": None,
-            "verification_status": "owner_provided",
-            "verification_notes": "Demo sample: All recurring costs disclosed by owner; awaiting physical check.",
+            "verification_status": "source_listed",
+            "verification_notes": "Demo sample: Source Listed status preview.",
             "approval_status": "approved",
             "verified_at": None,
-            "last_updated_at": days_ago(3),
-            "images": ["/images/pg-common-area.jpg", "/images/pg-double-room.jpg", "/images/pg-building-exterior.jpg"],
-            "amenities": ["wifi", "laundry", "washing_machine", "parking", "power_backup", "housekeeping", "cctv", "security", "attached_bathroom", "drinking_water", "lift", "gym", "common_area"],
+            "last_updated_at": days_ago(9),
+            "images": ["/images/pg-single-room.jpg"],
+            "amenities": ["wifi", "parking", "power_backup", "cctv", "security", "drinking_water"],
             "rooms": [
-                ("Single Occupancy (Non-AC)", 1, "non_ac", "attached", 13800, 10, 2, "Demo availability"),
-                ("Double Sharing (Non-AC)", 2, "non_ac", "attached", 9100, 26, 6, "Demo availability"),
-                ("Triple Sharing (Non-AC)", 3, "non_ac", "common", 7200, 18, 4, "Demo availability"),
+                ("Double Sharing (Non-AC)", 2, "non_ac", "attached", 9200, 20, 4, "Demo availability"),
+                ("Triple Sharing (Non-AC)", 3, "non_ac", "common", 7000, 15, 3, "Demo availability"),
             ],
             "reviews": [],
         },
@@ -1071,42 +1413,47 @@ def seed_database(conn: sqlite3.Connection) -> None:
                 security_deposit, one_time_charges, one_time_charges_note, optional_charges_note,
                 furnishing, curfew_policy, visitor_policy, refund_policy, rules_text,
                 contact_phone, contact_whatsapp, contact_email, official_website,
-                is_demo, is_featured, featured_label, verification_status, verification_notes,
-                approval_status, verified_at, images_json, last_updated_at, created_at
+                source_name, source_url, source_external_id, source_last_checked_at,
+                license_attribution, owner_confirmation_status, geo_validated, geo_validation_note,
+                photo_rights_note, is_demo, is_featured, featured_label,
+                verification_status, verification_notes, approval_status, verified_at,
+                images_json, last_updated_at, created_at
             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, 'Bengaluru', ?, ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?, ?,
                 ?, ?, ?,
-                ?, ?, ?, ?,
+                ?, ?, NULL, NULL,
                 ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
                 NULL, NULL, NULL, NULL,
-                1, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?
+                'Demo Seed (Development Only)', NULL, ?, ?,
+                'Illustrative demo data — not a real property', 'unconfirmed', 1, 'Demo Bengaluru coordinates',
+                'Demo local preview photo', 1, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?
             )
             """,
             (
-                item["slug"], owner_id, item["name"], item["city"], item["locality"],
+                item["slug"], owner_id, item["name"], item["locality"],
                 item["address"], item["lat"], item["lng"], item["description"],
                 item["gender_category"], item["food_included"], item["food_notes"],
                 item["meals_breakfast"], item["meals_lunch"], item["meals_dinner"],
                 item["veg_available"], item["non_veg_available"],
                 item["food_charge_monthly"], item["electricity_charge_type"],
                 item["electricity_charge_monthly"], item["maintenance_monthly"],
-                item["laundry_monthly"], item["other_recurring_label"],
-                item["other_recurring_monthly"], item["security_deposit"],
+                item["laundry_monthly"], item["security_deposit"],
                 item["one_time_charges"], item["one_time_charges_note"],
                 item["optional_charges_note"], item["furnishing"],
                 item["curfew_policy"], item["visitor_policy"], item["refund_policy"],
-                item["rules_text"], item["is_featured"], item["featured_label"],
+                item["rules_text"], f"demo:{item['slug']}", now,
+                item["is_featured"], item["featured_label"],
                 item["verification_status"], item["verification_notes"],
                 item["approval_status"], item["verified_at"],
                 json.dumps(item["images"]), item["last_updated_at"], days_ago(30),
             ),
         )
         pg_id = cur.lastrowid
-
         for r_type, sharing, ac, bath, rent, total, avail, avail_status in item["rooms"]:
             conn.execute(
                 """
@@ -1115,13 +1462,8 @@ def seed_database(conn: sqlite3.Connection) -> None:
                 """,
                 (pg_id, r_type, sharing, ac, bath, rent, total, avail, avail_status),
             )
-
         for slug in item["amenities"]:
-            conn.execute(
-                "INSERT OR IGNORE INTO pg_amenities (pg_id, amenity_slug) VALUES (?, ?)",
-                (pg_id, slug),
-            )
-
+            conn.execute("INSERT OR IGNORE INTO pg_amenities (pg_id, amenity_slug) VALUES (?, ?)", (pg_id, slug))
         for r_name, overall, clean, food, safe, staff, fac, val, comment, dur in item["reviews"]:
             conn.execute(
                 """
@@ -1131,49 +1473,17 @@ def seed_database(conn: sqlite3.Connection) -> None:
                 (pg_id, user_ids["user"], r_name, overall, clean, food, safe, staff, fac, val, comment, dur, days_ago(8)),
             )
 
-    # One pending owner submission so Admin Approval Queue is immediately testable
-    cur = conn.execute(
-        """
-        INSERT INTO pgs (
-            slug, owner_id, name, city, locality, address, lat, lng, description,
-            gender_category, food_included, food_notes,
-            meals_breakfast, meals_lunch, meals_dinner, veg_available, non_veg_available,
-            food_charge_monthly, electricity_charge_type, electricity_charge_monthly,
-            maintenance_monthly, laundry_monthly, other_recurring_label, other_recurring_monthly,
-            security_deposit, one_time_charges, one_time_charges_note, optional_charges_note,
-            furnishing, curfew_policy, visitor_policy, refund_policy, rules_text,
-            contact_phone, contact_whatsapp, contact_email, official_website,
-            is_demo, is_featured, featured_label, verification_status, verification_notes,
-            approval_status, verified_at, images_json, last_updated_at, created_at
-        ) VALUES (
-            'solace-corner-hsr-pending-demo', ?, 'Solace Corner HSR (Pending Demo)', 'Bengaluru', 'HSR Layout',
-            'Demo Address: Sector 1, HSR Layout, Bengaluru (Pending approval sample)', 12.9152, 77.6495,
-            'Sample pending listing queued for admin moderation in the Admin Dashboard.',
-            'unisex', 1, 'Breakfast & dinner (demo)', 1, 0, 1, 1, 0,
-            0, 'fixed', 500, 300, 0, NULL, NULL,
-            18000, 0, 'None', NULL,
-            'Fully furnished', 'No curfew', 'Day visitors allowed', '30 days notice', 'No smoking.',
-            NULL, NULL, NULL, NULL,
-            1, 0, NULL, 'pending', 'Awaiting initial admin moderation check (demo queue item).',
-            'pending', NULL, ?, ?, ?
-        )
-        """,
-        (owner_id, json.dumps(["/images/pg-single-room.jpg"]), days_ago(1), days_ago(1)),
-    )
-    pending_pg_id = cur.lastrowid
     conn.execute(
-        "INSERT INTO pg_rooms (pg_id, room_type, sharing_count, ac_type, bathroom_type, monthly_rent, total_beds, available_beds, availability_status) VALUES (?, 'Double Sharing (Non-AC)', 2, 'non_ac', 'attached', 10500, 14, 4, 'Demo availability')",
-        (pending_pg_id,),
-    )
-    for slug in ("wifi", "power_backup", "cctv", "security", "drinking_water"):
-        conn.execute("INSERT OR IGNORE INTO pg_amenities (pg_id, amenity_slug) VALUES (?, ?)", (pending_pg_id, slug))
-
-    conn.execute(
-        "INSERT INTO audit_logs (actor_user_id, action, target_type, target_id, details, created_at) VALUES (?, 'seed_demo_data', 'system', 0, 'Initialized demo listings and reference localities', ?)",
+        "INSERT INTO audit_logs (actor_user_id, action, target_type, target_id, details, created_at) VALUES (?, 'seed_demo_data', 'system', 0, 'Initialized development demo listings (DEMO_MODE=true)', ?)",
         (user_ids["admin"], now),
     )
-
     conn.commit()
+
+
+def _bool_or_none(val: Any) -> bool | None:
+    if val is None:
+        return None
+    return bool(val)
 
 
 def hydrate_pg(
@@ -1192,11 +1502,16 @@ def hydrate_pg(
     pg["images"] = json.loads(pg.pop("images_json", "[]") or "[]")
     pg["is_demo"] = bool(pg.get("is_demo"))
     pg["is_featured"] = bool(pg.get("is_featured"))
-    pg["meals_breakfast"] = bool(pg.get("meals_breakfast"))
-    pg["meals_lunch"] = bool(pg.get("meals_lunch"))
-    pg["meals_dinner"] = bool(pg.get("meals_dinner"))
-    pg["veg_available"] = bool(pg.get("veg_available"))
-    pg["non_veg_available"] = bool(pg.get("non_veg_available"))
+    pg["geo_validated"] = bool(pg.get("geo_validated"))
+    pg["near_ait"] = bool(pg.get("near_ait"))
+    pg["distance_from_ait_km"] = round(float(pg["distance_from_ait_km"]), 2) if pg.get("distance_from_ait_km") is not None else distance_from_ait_km(pg.get("lat"), pg.get("lng"))
+    if pg.get("near_ait") is False and pg["distance_from_ait_km"] is not None and pg["distance_from_ait_km"] <= AIT_RADIUS_KM:
+        pg["near_ait"] = True
+    pg["meals_breakfast"] = _bool_or_none(pg.get("meals_breakfast"))
+    pg["meals_lunch"] = _bool_or_none(pg.get("meals_lunch"))
+    pg["meals_dinner"] = _bool_or_none(pg.get("meals_dinner"))
+    pg["veg_available"] = _bool_or_none(pg.get("veg_available"))
+    pg["non_veg_available"] = _bool_or_none(pg.get("non_veg_available"))
 
     rooms = [
         dict(r)
@@ -1240,7 +1555,7 @@ def hydrate_pg(
     pricing = compute_pricing(pg, rooms, selected_sharing=selected_sharing)
 
     pg["rooms"] = rooms
-    pg["sharing_options"] = sorted({int(r["sharing_count"]) for r in rooms})
+    pg["sharing_options"] = sorted({int(r["sharing_count"]) for r in rooms if r.get("sharing_count") is not None})
     pg["amenities"] = amenities
     pg["amenity_slugs"] = [a["slug"] for a in amenities]
     pg["pricing"] = pricing
@@ -1264,10 +1579,74 @@ def hydrate_pg(
         pg["distance_km"] = None
         pg["distance_from"] = None
 
-    # Contact safety: never fabricate phone or external URL for demo listings
-    pg["contact_available"] = bool(pg.get("contact_phone") or pg.get("contact_whatsapp") or pg.get("official_website"))
+    pg["contact_available"] = bool(
+        pg.get("contact_phone")
+        or pg.get("contact_whatsapp")
+        or pg.get("contact_email")
+        or pg.get("official_website")
+    )
+
+    # Pull confirmed contacts strictly from property_contacts (never expose unconfirmed lead numbers publicly!)
+    confirmed_rows = conn.execute(
+        "SELECT contact_type, value FROM property_contacts WHERE pg_id = ? AND confirmation_status = 'confirmed' ORDER BY id ASC",
+        (pg_id,),
+    ).fetchall()
+    confirmed_phone = next((r["value"] for r in confirmed_rows if r["contact_type"] == "phone"), None)
+    confirmed_wa = next((r["value"] for r in confirmed_rows if r["contact_type"] == "whatsapp"), None)
+    confirmed_email = next((r["value"] for r in confirmed_rows if r["contact_type"] == "email"), None)
+    confirmed_web = next((r["value"] for r in confirmed_rows if r["contact_type"] == "website"), None)
+
+    pg["confirmed_phone"] = confirmed_phone
+    pg["confirmed_whatsapp"] = confirmed_wa
+    pg["confirmed_email"] = confirmed_email
+    pg["confirmed_website"] = confirmed_web or pg.get("official_website")
+    pg["has_confirmed_phone"] = bool(confirmed_phone)
+    pg["has_confirmed_whatsapp"] = bool(confirmed_wa)
+    # Public contact_phone / contact_whatsapp only exposed when explicitly confirmed!
+    if confirmed_phone:
+        pg["contact_phone"] = confirmed_phone
+        pg["contact_available"] = True
+    elif pg.get("source_name") != "OpenStreetMap (ODbL)":
+        pg["contact_phone"] = None
+    if confirmed_wa:
+        pg["contact_whatsapp"] = confirmed_wa
+        pg["contact_available"] = True
+    elif pg.get("source_name") != "OpenStreetMap (ODbL)":
+        pg["contact_whatsapp"] = None
+
+    # Active authorized images from property_images (only owner_submitted or licensed shown publicly)
+    auth_imgs = [
+        dict(im)
+        for im in conn.execute(
+            "SELECT id, image_url, category, rights_status, source_name, attribution FROM property_images WHERE pg_id = ? AND is_active = 1 AND rights_status IN ('owner_submitted', 'licensed') ORDER BY id ASC",
+            (pg_id,),
+        ).fetchall()
+    ]
+    if auth_imgs:
+        pg["images"] = [im["image_url"] for im in auth_imgs]
+        pg["authorized_images"] = auth_imgs
+    else:
+        pg["authorized_images"] = []
+
+    fs_count = conn.execute("SELECT COUNT(*) FROM pg_field_sources WHERE pg_id = ?", (pg_id,)).fetchone()[0]
+    pg["field_source_count"] = int(fs_count)
 
     if include_details:
+        pg["field_sources"] = [
+            dict(fs)
+            for fs in conn.execute(
+                "SELECT field_name, source_name, source_url, confidence, fetched_at FROM pg_field_sources WHERE pg_id = ? ORDER BY field_name ASC",
+                (pg_id,),
+            ).fetchall()
+        ]
+        pg["verification_history"] = [
+            dict(vr)
+            for vr in conn.execute(
+                "SELECT verification_status, method, evidence, admin_notes, created_at FROM verification_records WHERE pg_id = ? ORDER BY id DESC LIMIT 20",
+                (pg_id,),
+            ).fetchall()
+        ]
+
         reviews = [
             dict(rv)
             for rv in conn.execute(
@@ -1295,7 +1674,7 @@ def hydrate_pg(
         for lm in landmarks:
             lm["is_demo"] = bool(lm["is_demo"])
             lm["distance_km"] = haversine_km(pg["lat"], pg["lng"], lm["lat"], lm["lng"])
-            lm["distance_note"] = "Straight-line estimate (demo)"
+            lm["distance_note"] = "Straight-line estimate"
         landmarks.sort(key=lambda x: x["distance_km"])
         pg["nearby_landmarks"] = landmarks[:8]
 

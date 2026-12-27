@@ -29,35 +29,81 @@ from typing import Any
 # and direct execution (python backend/server.py).
 try:
     from .db import (
+        APPROVAL_STATUSES,
         BASE_DIR,
+        OWNER_CONFIRMATION_STATUSES,
         UPLOADS_DIR,
+        VERIFICATION_STATUSES,
+        add_property_contact,
         ensure_db_ready,
         get_connection,
         hash_password,
         hash_token,
-        haversine_km,
         hydrate_pg,
         init_schema,
+        log_verification_record,
+        migrate_schema,
+        purge_demo_data,
+        record_field_sources,
         seed_database,
         slugify,
         utc_now_iso,
         verify_password,
     )
+    from .geo import (
+        AIT_CAMPUS_ADDRESS,
+        AIT_CAMPUS_FULL_NAME,
+        AIT_CAMPUS_LAT,
+        AIT_CAMPUS_LNG,
+        AIT_CAMPUS_NAME,
+        AIT_CAMPUS_OSM_URL,
+        AIT_COLLECTION_SLUG,
+        AIT_PRIORITY_SUBAREAS,
+        AIT_RADIUS_KM,
+        distance_from_ait_km,
+        haversine_km,
+        is_likely_duplicate,
+        resolve_bengaluru_locality,
+        validate_bengaluru_location,
+    )
 except ImportError:
     from db import (
+        APPROVAL_STATUSES,
         BASE_DIR,
+        OWNER_CONFIRMATION_STATUSES,
         UPLOADS_DIR,
+        VERIFICATION_STATUSES,
+        add_property_contact,
         ensure_db_ready,
         get_connection,
         hash_password,
         hash_token,
-        haversine_km,
         hydrate_pg,
         init_schema,
+        log_verification_record,
+        migrate_schema,
+        purge_demo_data,
+        record_field_sources,
         seed_database,
         slugify,
         utc_now_iso,
         verify_password,
+    )
+    from geo import (
+        AIT_CAMPUS_ADDRESS,
+        AIT_CAMPUS_FULL_NAME,
+        AIT_CAMPUS_LAT,
+        AIT_CAMPUS_LNG,
+        AIT_CAMPUS_NAME,
+        AIT_CAMPUS_OSM_URL,
+        AIT_COLLECTION_SLUG,
+        AIT_PRIORITY_SUBAREAS,
+        AIT_RADIUS_KM,
+        distance_from_ait_km,
+        haversine_km,
+        is_likely_duplicate,
+        resolve_bengaluru_locality,
+        validate_bengaluru_location,
     )
 
 PUBLIC_DIR = BASE_DIR / "frontend"
@@ -80,9 +126,9 @@ def _load_dotenv(env_path: Path) -> None:
 
 _load_dotenv(BASE_DIR / ".env")
 
-DEMO_MODE = os.environ.get("DEMO_MODE", "true").lower() == "true"
-EXPOSE_DEMO_OTP = os.environ.get("EXPOSE_DEMO_OTP", "true").lower() == "true" and DEMO_MODE
-EXPOSE_DEMO_AUTH_TOKENS = os.environ.get("EXPOSE_DEMO_AUTH_TOKENS", "true").lower() == "true" and DEMO_MODE
+DEMO_MODE = os.environ.get("DEMO_MODE", "false").lower() == "true"
+EXPOSE_DEMO_OTP = os.environ.get("EXPOSE_DEMO_OTP", "false").lower() == "true" and DEMO_MODE
+EXPOSE_DEMO_AUTH_TOKENS = os.environ.get("EXPOSE_DEMO_AUTH_TOKENS", "false").lower() == "true" and DEMO_MODE
 
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 SMS_API_KEY = os.environ.get("SMS_API_KEY", "").strip()
@@ -102,25 +148,35 @@ ALLOWED_UPLOAD_EXT = {
 }
 
 VERIFICATION_META = {
-    "verified": {
-        "label": "Verified listing",
-        "tone": "success",
-        "description": "Property details and documents reviewed against Namma Stay's checklist.",
+    "source_listed": {
+        "label": "Source Listed",
+        "tone": "neutral",
+        "description": "Imported from a permitted public/open data source (e.g. OpenStreetMap ODbL). Not yet confirmed by the owner or physically verified by Namma Stay.",
     },
-    "owner_provided": {
-        "label": "Owner-provided details",
+    "owner_confirmed": {
+        "label": "Owner Confirmed",
         "tone": "info",
-        "description": "Details submitted by the PG owner. Independent verification not yet completed.",
+        "description": "Details submitted or confirmed by the PG owner. Independent physical verification has not yet been completed.",
     },
-    "pending": {
-        "label": "Verification pending",
+    "physically_verified": {
+        "label": "Physically Verified",
+        "tone": "success",
+        "description": "Property address, pricing, and key facilities physically checked against Namma Stay's verification checklist.",
+    },
+    "pending_review": {
+        "label": "Pending Review",
         "tone": "warning",
-        "description": "Listing submitted and awaiting moderation/verification checks.",
+        "description": "Submitted or updated listing awaiting administrator moderation and verification review.",
     },
     "needs_update": {
-        "label": "Information needs updating",
+        "label": "Needs Update",
         "tone": "danger",
-        "description": "Some pricing or facility details may be outdated or undisclosed.",
+        "description": "Some pricing, availability, or contact details may be outdated or missing confirmation.",
+    },
+    "rejected": {
+        "label": "Rejected",
+        "tone": "danger",
+        "description": "Information is invalid, duplicated, or could not be substantiated.",
     },
 }
 
@@ -253,6 +309,8 @@ def query_pgs(
     amenities_raw = qp("amenities")
     verification_status = qp("verification_status").lower()
     featured_only = qp("featured") == "1"
+    near_ait = qp("near_ait") == "1"
+    max_ait_km = safe_float(qp("max_ait_km"), min_val=0.1, max_val=50.0)
     sort_by = qp("sort") or "relevance"
     limit = safe_int(qp("limit"), default=50, min_val=1, max_val=100) or 50
     offset = safe_int(qp("offset"), default=0, min_val=0) or 0
@@ -277,25 +335,44 @@ def query_pgs(
     if locality:
         sql += " AND LOWER(locality) = LOWER(?)"
         args.append(locality)
-    if gender in ("boys", "girls", "unisex"):
+    if gender in ("boys", "girls", "unisex", "not_disclosed"):
         sql += " AND gender_category = ?"
         args.append(gender)
+    source_filter = qp("source_name")
+    if source_filter:
+        sql += " AND LOWER(COALESCE(source_name, '')) = LOWER(?)"
+        args.append(source_filter)
+    owner_conf = qp("owner_confirmation_status").lower()
+    if owner_conf in OWNER_CONFIRMATION_STATUSES:
+        sql += " AND owner_confirmation_status = ?"
+        args.append(owner_conf)
     if verification_status in VERIFICATION_META:
         sql += " AND verification_status = ?"
         args.append(verification_status)
     if featured_only:
         sql += " AND is_featured = 1"
+    if near_ait:
+        sql += " AND near_ait = 1"
+    if max_ait_km is not None:
+        sql += " AND distance_from_ait_km IS NOT NULL AND distance_from_ait_km <= ?"
+        args.append(max_ait_km)
 
     rows = conn.execute(sql, args).fetchall()
     fav_ids = get_favorite_ids(conn, user_id)
 
-    # Landmark name matching for free-text q
+    # Landmark name matching for free-text q (prioritize exact AIT Soladevanahalli match)
     matched_landmark_from_q = None
     if q and not landmark_info:
-        lm_matches = conn.execute(
-            "SELECT * FROM landmarks WHERE LOWER(name) LIKE ? LIMIT 1",
-            (f"%{q}%",),
-        ).fetchone()
+        if any(k in q for k in ("acharya", "soladevanahalli", "achit", "thammenahalli", "mspp")) or re.search(r"\bait\b", q):
+            lm_matches = conn.execute(
+                "SELECT * FROM landmarks WHERE name = ? LIMIT 1",
+                (AIT_CAMPUS_FULL_NAME,),
+            ).fetchone()
+        else:
+            lm_matches = conn.execute(
+                "SELECT * FROM landmarks WHERE LOWER(name) LIKE ? LIMIT 1",
+                (f"%{q}%",),
+            ).fetchone()
         if lm_matches:
             matched_landmark_from_q = dict(lm_matches)
 
@@ -316,12 +393,13 @@ def query_pgs(
         # Free-text search
         if q:
             haystack = " ".join([
-                item["name"],
-                item["city"],
-                item["locality"],
-                item["address"],
-                item["description"],
-                item["gender_category"],
+                item.get("name") or "",
+                item.get("city") or "",
+                item.get("locality") or "",
+                item.get("address") or "",
+                item.get("description") or "",
+                item.get("gender_category") or "",
+                item.get("source_name") or "",
             ]).lower()
             near_lm = matched_landmark_from_q is not None and item["distance_km"] is not None and item["distance_km"] <= 8.0
             if q not in haystack and not near_lm:
@@ -332,10 +410,14 @@ def query_pgs(
             if not any(s in item["sharing_options"] for s in selected_sharing):
                 continue
 
-        # Rent range filter (matches if ANY room meets criteria, or min_rent matches)
-        room_rents = [int(r["monthly_rent"]) for r in item["rooms"]]
+        # Rent range filter (matches only disclosed room rents; never fabricates rent)
+        room_rents = [int(r["monthly_rent"]) for r in item["rooms"] if r.get("monthly_rent") is not None]
         if selected_sharing:
-            room_rents = [int(r["monthly_rent"]) for r in item["rooms"] if int(r["sharing_count"]) in selected_sharing]
+            room_rents = [
+                int(r["monthly_rent"])
+                for r in item["rooms"]
+                if r.get("monthly_rent") is not None and int(r["sharing_count"]) in selected_sharing
+            ]
         if min_rent is not None:
             if not any(r >= min_rent for r in room_rents):
                 continue
@@ -381,17 +463,43 @@ def query_pgs(
         results.sort(key=lambda x: -(x["pricing"]["estimated_monthly_total"] or x["pricing"]["min_rent"] or 0))
     elif sort_by == "recently_updated":
         results.sort(key=lambda x: x["last_updated_at"], reverse=True)
+    elif sort_by == "distance_ait":
+        results.sort(
+            key=lambda x: (
+                0 if (x.get("ait_walking_distance_km") is not None or x.get("ait_driving_distance_km") is not None) else 1,
+                x["ait_walking_distance_km"]
+                if x.get("ait_walking_distance_km") is not None
+                else (
+                    x["ait_driving_distance_km"]
+                    if x.get("ait_driving_distance_km") is not None
+                    else (x["distance_from_ait_km"] if x.get("distance_from_ait_km") is not None else 9999)
+                ),
+            )
+        )
+    elif sort_by == "distance_ait_straight":
+        results.sort(
+            key=lambda x: x["distance_from_ait_km"] if x.get("distance_from_ait_km") is not None else 9999
+        )
     elif sort_by == "distance" and effective_lm:
         results.sort(key=lambda x: x["distance_km"] if x["distance_km"] is not None else 9999)
     else:
-        # Relevance: verification completeness + transparency + distance (if landmark) + recency
-        ver_rank = {"verified": 3, "owner_provided": 2, "pending": 1, "needs_update": 0}
+        # Relevance: verification level + contact/address completeness + transparency + distance
+        ver_rank = {
+            "physically_verified": 4,
+            "owner_confirmed": 3,
+            "source_listed": 2,
+            "pending_review": 1,
+            "needs_update": 0,
+        }
         results.sort(
             key=lambda x: (
                 -(ver_rank.get(x["verification_status"], 0)),
                 -(x["pricing"]["transparency_score"]),
+                0 if x.get("address") else 1,
+                0 if x.get("contact_available") else 1,
                 (x["distance_km"] if (effective_lm and x["distance_km"] is not None) else 0),
                 0 if x["is_featured"] else 1,
+                x["name"].lower(),
             )
         )
 
@@ -539,7 +647,8 @@ def run_assistant(
                     f"  - Est. monthly total: {'₹' + format(pr['estimated_monthly_total'], ',') + (' (partial)' if pr['is_partial'] else '') if pr['estimated_monthly_total'] is not None else 'Not disclosed'}\n"
                     f"  - Security deposit: {dep} | Food: {food}\n"
                     f"  - Missing/metered info: {missing}\n"
-                    f"  - Status: {VERIFICATION_META[p['verification_status']]['label']}"
+                    f"  - Status: {VERIFICATION_META.get(p['verification_status'], {}).get('label', p['verification_status'])}\n"
+                    f"  - Source: {p.get('source_name') or 'Not disclosed'}"
                 )
             lines.append("\nOpen the **Compare** page to inspect every room type, amenity, and distance side by side.")
             return {
@@ -552,7 +661,7 @@ def run_assistant(
             }
 
     # 3. Context-specific PG question
-    if context_pg_id and any(k in low for k in ("this pg", "this listing", "price", "cost", "rent", "deposit", "food", "meal", "rule", "curfew", "visitor", "amenity", "amenities", "wifi", "ac", "laundry", "verify", "verified", "address", "contact", "hidden", "electricity", "maintenance")):
+    if context_pg_id and any(k in low for k in ("this pg", "this listing", "price", "cost", "rent", "deposit", "food", "meal", "rule", "curfew", "visitor", "amenity", "amenities", "wifi", "ac", "laundry", "verify", "verified", "address", "contact", "hidden", "electricity", "maintenance", "source")):
         row = conn.execute("SELECT * FROM pgs WHERE id = ? AND approval_status='approved'", (context_pg_id,)).fetchone()
         if row:
             pg = hydrate_pg(conn, row, include_details=True)
@@ -585,18 +694,30 @@ def run_assistant(
                 lines.append(f"- Visitor policy: {pg['visitor_policy'] or 'Not disclosed'}")
                 lines.append(f"- Cancellation/refund: {pg['refund_policy'] or 'Not disclosed'}")
                 lines.append(f"- Other rules: {pg['rules_text'] or 'Not disclosed'}")
-            elif any(k in low for k in ("verify", "verified", "trust", "contact", "phone", "address")):
-                lines.append(f"- Status: **{VERIFICATION_META[pg['verification_status']]['label']}**")
+            elif any(k in low for k in ("verify", "verified", "trust", "contact", "phone", "address", "source")):
+                lines.append(f"- Verification status: **{VERIFICATION_META.get(pg['verification_status'], {}).get('label', pg['verification_status'])}**")
+                lines.append(f"- Owner confirmation: **{pg.get('owner_confirmation_status') or 'unconfirmed'}**")
+                lines.append(f"- Source: **{pg.get('source_name') or 'Not disclosed'}**")
+                if pg.get("source_url"):
+                    lines.append(f"- Source URL: {pg['source_url']}")
                 lines.append(f"- Notes: {pg['verification_notes'] or 'Not disclosed'}")
                 lines.append(f"- Last updated: {pg['last_updated_at'][:10]}")
-                lines.append(f"- Address: {pg['address']}")
+                lines.append(f"- Address: {pg['address'] or 'Not disclosed'}")
                 if not pg["contact_available"]:
-                    lines.append("- Contact: **Not disclosed** (demo listing — real owner phone numbers are never fabricated).")
+                    lines.append("- Contact: **Not disclosed** (Namma Stay never fabricates owner phone numbers).")
+                elif pg.get("contact_phone"):
+                    lines.append(f"- Public business phone: {pg['contact_phone']}")
             else:
                 am_labels = [a["label"] for a in pg["amenities"]]
                 lines.append(f"- Amenities listed ({len(am_labels)}): {', '.join(am_labels) if am_labels else 'Not disclosed'}")
                 lines.append(f"- Furnishing: {pg['furnishing'] or 'Not disclosed'}")
-                lines.append(f"- Rooms: " + "; ".join(f"{r['room_type']} (₹{r['monthly_rent']:,}/mo)" for r in pg["rooms"]))
+                if pg["rooms"]:
+                    lines.append("- Rooms: " + "; ".join(
+                        f"{r['room_type']} ({'₹' + format(r['monthly_rent'], ',') + '/mo' if r['monthly_rent'] is not None else 'Not disclosed'})"
+                        for r in pg["rooms"]
+                    ))
+                else:
+                    lines.append("- Rooms: Not disclosed")
 
             base_reply = "\n".join(lines)
             llm_reply = _call_optional_llm(msg, json.dumps(pg, default=str))
@@ -664,21 +785,33 @@ def run_assistant(
             break
 
     # Landmark
-    for lm in landmarks:
-        tokens = [t for t in re.split(r"[^a-z0-9]+", lm["name"].lower()) if len(t) >= 4]
-        if any(t in low for t in ("metro", "college", "university", "tech park", "itpl", "manyata", "christ", "infosys", "iiit", "hospital")):
-            if lm["name"].lower() in low or (lm["type"] == "metro" and lm["locality"].lower() in low) or any(tok in low for tok in tokens if tok in ("manyata", "itpl", "christ", "infosys", "iiit", "rmz", "ecoworld")):
-                suggested_filters["landmark_id"] = str(lm["id"])
-                params["landmark_id"] = [str(lm["id"])]
-                params["sort"] = ["distance"]
-                break
+    if any(k in low for k in ("acharya", "soladevanahalli", "achit", "thammenahalli", "mspp")) or re.search(r"\bait\b", low):
+        suggested_filters["near_ait"] = "1"
+        suggested_filters["sort"] = "distance_ait"
+        params["near_ait"] = ["1"]
+        params["sort"] = ["distance_ait"]
+    else:
+        for lm in landmarks:
+            tokens = [t for t in re.split(r"[^a-z0-9]+", lm["name"].lower()) if len(t) >= 4]
+            if any(t in low for t in ("metro", "college", "university", "tech park", "itpl", "manyata", "christ", "infosys", "iiit", "hospital")):
+                if lm["name"].lower() in low or (lm["type"] == "metro" and lm["locality"].lower() in low) or any(tok in low for tok in tokens if tok in ("manyata", "itpl", "christ", "infosys", "iiit", "rmz", "ecoworld")):
+                    suggested_filters["landmark_id"] = str(lm["id"])
+                    params["landmark_id"] = [str(lm["id"])]
+                    params["sort"] = ["distance"]
+                    break
 
-    # Amenities
+    # Amenities (use word boundaries to avoid matching 'ac' inside 'Acharya')
     am_hits = []
     for a in all_amenities:
         slug = a["slug"]
         lbl = a["label"].lower()
-        if lbl in low or (slug == "wifi" and "wifi" in low) or (slug == "ac" and re.search(r"\bac\b", low)):
+        if slug == "ac":
+            if re.search(r"\b(ac|a\.c\.|air\s*cond\w*)\b", low):
+                am_hits.append(slug)
+        elif slug == "wifi":
+            if re.search(r"\b(wifi|wi-fi|internet)\b", low):
+                am_hits.append(slug)
+        elif re.search(rf"\b{re.escape(lbl)}\b", low):
             am_hits.append(slug)
     if am_hits:
         suggested_filters["amenities"] = ",".join(am_hits)
@@ -695,14 +828,22 @@ def run_assistant(
     if not params:
         # Friendly intro with honest DB summary
         total_approved = conn.execute("SELECT COUNT(*) FROM pgs WHERE approval_status='approved'").fetchone()[0]
+        demo_count = conn.execute("SELECT COUNT(*) FROM pgs WHERE approval_status='approved' AND is_demo = 1").fetchone()[0]
+        real_count = total_approved - demo_count
+        if demo_count > 0 and real_count == 0:
+            scope_note = f"{total_approved} active demo listings across Bengaluru"
+        elif real_count > 0 and demo_count == 0:
+            scope_note = f"{real_count} Bengaluru listings from permitted real-data sources"
+        else:
+            scope_note = f"{real_count} real Bengaluru listing(s) and {demo_count} demo preview(s)"
         reply = (
-            f"Hi! I'm **Namma Stay Assistant**. I answer strictly from our live database ({total_approved} active demo listings across Bengaluru).\n\n"
+            f"Hi! I'm **Namma Stay Assistant**. I answer strictly from our live database ({scope_note}).\n\n"
             "Try asking me:\n"
-            "• \"Show girls PG with food under ₹12,000\"\n"
+            "• \"Girls hostels in Koramangala\"\n"
             "• \"PGs near Manyata Tech Park\"\n"
-            "• \"Budget double sharing with Wi-Fi and washing machine\"\n"
+            "• \"Boys PG in Hebbal\"\n"
             "• \"How does Namma Stay transparent pricing work?\"\n\n"
-            "Tip: Open any PG details page or add PGs to Compare and ask me to explain the cost breakdown!"
+            "Note: Missing rent, food, deposit, or contact details are always reported as **Not disclosed** — never guessed."
         )
         return {
             "reply": reply,
@@ -730,7 +871,17 @@ def run_assistant(
     lines = [f"Found **{len(pgs)} matching listing(s)** in our database (showing top {len(top_pgs)}):\n"]
     for p in top_pgs:
         line = summarize_pg(p)
-        if p.get("distance_km") is not None and meta.get("active_landmark"):
+        if params.get("near_ait") == ["1"]:
+            parts = []
+            if p.get("ait_walking_distance_km") is not None:
+                parts.append(f"{p['ait_walking_distance_km']} km walk (~{p.get('ait_walking_duration_min') or '?'} min)")
+            if p.get("ait_driving_distance_km") is not None:
+                parts.append(f"{p['ait_driving_distance_km']} km drive")
+            if p.get("distance_from_ait_km") is not None:
+                parts.append(f"{p['distance_from_ait_km']} km straight-line")
+            if parts:
+                line += f" — From AIT: {' · '.join(parts)}"
+        elif p.get("distance_km") is not None and meta.get("active_landmark"):
             line += f" (~{p['distance_km']} km straight-line est. from {meta['active_landmark']['name']})"
         lines.append(line)
     lines.append("\n*All figures come directly from stored listings. Undisclosed costs are flagged explicitly — never guessed.*")
@@ -771,17 +922,47 @@ def _validate_and_save_pg_payload(
     city = (data.get("city") or "Bengaluru").strip()
     locality = (data.get("locality") or "").strip()
     address = (data.get("address") or "").strip()
-    description = (data.get("description") or "").strip()
+    description = (data.get("description") or "").strip() or None
     gender = (data.get("gender_category") or "").strip().lower()
 
     if len(name) < 3:
         return None, "PG name must be at least 3 characters."
     if not locality:
-        return None, "Locality is required."
+        return None, "Bengaluru locality is required."
     if len(address) < 5:
-        return None, "Complete address is required."
-    if gender not in ("boys", "girls", "unisex"):
-        return None, "Gender category must be boys, girls, or unisex."
+        return None, "Complete Bengaluru street address is required."
+    if gender not in ("boys", "girls", "unisex", "not_disclosed"):
+        return None, "Gender category must be boys, girls, unisex, or not_disclosed."
+
+    lat = safe_float(data.get("lat"), min_val=-90, max_val=90)
+    lng = safe_float(data.get("lng"), min_val=-180, max_val=180)
+    if lat is None or lng is None:
+        loc_row = conn.execute("SELECT lat, lng FROM localities WHERE city='Bengaluru' AND LOWER(name)=LOWER(?) LIMIT 1", (locality,)).fetchone()
+        if loc_row:
+            lat, lng = loc_row["lat"], loc_row["lng"]
+
+    ok_geo, geo_note = validate_bengaluru_location(
+        city=city,
+        address=address,
+        locality=locality,
+        state=data.get("state"),
+        lat=lat,
+        lng=lng,
+        require_coords=(lat is not None or lng is not None),
+    )
+    if not ok_geo:
+        return None, geo_note
+
+    if lat is None or lng is None:
+        resolved_loc, _ = resolve_bengaluru_locality(locality, address=address, name=name)
+        loc_row = conn.execute("SELECT lat, lng FROM localities WHERE city='Bengaluru' AND LOWER(name)=LOWER(?) LIMIT 1", (resolved_loc,)).fetchone()
+        lat = loc_row["lat"] if loc_row else 12.9716
+        lng = loc_row["lng"] if loc_row else 77.5946
+        geo_note = "Validated via Bengaluru text; coordinates set to locality center pending admin check."
+
+    city = "Bengaluru"
+    ait_dist = distance_from_ait_km(lat, lng)
+    is_near_ait = 1 if (ait_dist is not None and ait_dist <= AIT_RADIUS_KM) else 0
 
     rooms = data.get("rooms") or []
     if not isinstance(rooms, list) or len(rooms) == 0:
@@ -793,8 +974,8 @@ def _validate_and_save_pg_payload(
         sharing = safe_int(r.get("sharing_count"), min_val=1, max_val=6)
         if not rent or not sharing:
             return None, "Each room option requires a valid sharing count (1-6) and monthly rent."
-        ac = r.get("ac_type") if r.get("ac_type") in ("ac", "non_ac", "both") else "non_ac"
-        bath = r.get("bathroom_type") if r.get("bathroom_type") in ("attached", "common", "both") else "common"
+        ac = r.get("ac_type") if r.get("ac_type") in ("ac", "non_ac", "both", "not_disclosed") else "not_disclosed"
+        bath = r.get("bathroom_type") if r.get("bathroom_type") in ("attached", "common", "both", "not_disclosed") else "not_disclosed"
         parsed_rooms.append({
             "room_type": (r.get("room_type") or f"{sharing}-Sharing ({ac.upper()})").strip(),
             "sharing_count": sharing,
@@ -805,14 +986,6 @@ def _validate_and_save_pg_payload(
             "available_beds": safe_int(r.get("available_beds"), min_val=0, max_val=500),
             "availability_status": (r.get("availability_status") or "Owner-reported").strip()[:60],
         })
-
-    # Optional coordinates fallback to locality center
-    lat = safe_float(data.get("lat"), min_val=-90, max_val=90)
-    lng = safe_float(data.get("lng"), min_val=-180, max_val=180)
-    if lat is None or lng is None:
-        loc_row = conn.execute("SELECT lat, lng FROM localities WHERE LOWER(name)=LOWER(?) LIMIT 1", (locality,)).fetchone()
-        lat = loc_row["lat"] if loc_row else 12.9716
-        lng = loc_row["lng"] if loc_row else 77.5946
 
     elec_type = data.get("electricity_charge_type") if data.get("electricity_charge_type") in ("included", "fixed", "metered", "not_disclosed") else "not_disclosed"
     food_inc_raw = data.get("food_included")
@@ -827,9 +1000,20 @@ def _validate_and_save_pg_payload(
     if contact_email and not EMAIL_RE.match(contact_email):
         return None, "Contact email format is invalid."
 
-    images = [str(u).strip() for u in (data.get("images") or []) if str(u).strip().startswith(("/images/", "/uploads/", "https://", "http://"))]
-    if not images:
-        images = ["/images/pg-building-exterior.jpg"]
+    # Duplicate check for new owner submissions
+    if existing_pg_id is None:
+        existing_pgs = [
+            dict(r)
+            for r in conn.execute("SELECT id, name, lat, lng, contact_phone FROM pgs").fetchall()
+        ]
+        for ex in existing_pgs:
+            dup, reason = is_likely_duplicate(name, lat, lng, contact_phone, ex)
+            if dup:
+                return None, f"Possible duplicate listing detected ({reason}). Contact admin to claim the existing listing instead."
+
+    # Never inject stock demo photos for real owner submissions
+    images = [str(u).strip() for u in (data.get("images") or []) if str(u).strip().startswith(("/uploads/", "https://", "http://"))]
+    photo_rights = "Owner-uploaded property photo" if images else None
 
     now = utc_now_iso()
     if existing_pg_id is None:
@@ -850,8 +1034,11 @@ def _validate_and_save_pg_payload(
                 security_deposit, one_time_charges, one_time_charges_note, optional_charges_note,
                 furnishing, curfew_policy, visitor_policy, refund_policy, rules_text,
                 contact_phone, contact_whatsapp, contact_email, official_website,
-                is_demo, is_featured, featured_label, verification_status, verification_notes,
-                approval_status, verified_at, images_json, last_updated_at, created_at
+                source_name, source_url, source_external_id, source_last_checked_at,
+                license_attribution, owner_confirmation_status, geo_validated, geo_validation_note,
+                photo_rights_note, distance_from_ait_km, near_ait, is_demo, is_featured, featured_label,
+                verification_status, verification_notes, approval_status, verified_at,
+                images_json, last_updated_at, created_at
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?,
@@ -861,12 +1048,15 @@ def _validate_and_save_pg_payload(
                 ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
                 ?, ?, ?, ?,
-                0, 0, NULL, 'pending', 'Submitted by owner — awaiting admin review before verification.',
+                'Direct Owner Submission', ?, NULL, ?,
+                'Submitted directly by property owner/representative', 'pending_confirmation', 1, ?,
+                ?, ?, ?, 0, 0, NULL,
+                'pending_review', 'Submitted by owner — awaiting admin review before verification.',
                 'pending', NULL, ?, ?, ?
             )
             """,
             (
-                slug, owner_id, name, city, locality, address, lat, lng, description or "Owner-submitted PG listing.",
+                slug, owner_id, name, city, locality, address, lat, lng, description,
                 gender, food_inc, (data.get("food_notes") or "").strip() or None,
                 1 if data.get("meals_breakfast") else 0,
                 1 if data.get("meals_lunch") else 0,
@@ -890,6 +1080,7 @@ def _validate_and_save_pg_payload(
                 (data.get("refund_policy") or "").strip() or None,
                 (data.get("rules_text") or "").strip() or None,
                 contact_phone, contact_whatsapp, contact_email, official_website,
+                official_website, now, geo_note, photo_rights, ait_dist, is_near_ait,
                 json.dumps(images), now, now,
             ),
         )
@@ -907,12 +1098,15 @@ def _validate_and_save_pg_payload(
                 security_deposit = ?, one_time_charges = ?, one_time_charges_note = ?, optional_charges_note = ?,
                 furnishing = ?, curfew_policy = ?, visitor_policy = ?, refund_policy = ?, rules_text = ?,
                 contact_phone = ?, contact_whatsapp = ?, contact_email = ?, official_website = ?,
-                verification_status = 'pending', verification_notes = 'Listing updated by owner — awaiting re-verification.',
+                source_last_checked_at = ?, geo_validated = 1, geo_validation_note = ?, photo_rights_note = ?,
+                distance_from_ait_km = ?, near_ait = ?,
+                verification_status = 'pending_review',
+                verification_notes = 'Listing updated by owner — awaiting re-review before confirming.',
                 images_json = ?, last_updated_at = ?
             WHERE id = ?
             """,
             (
-                name, city, locality, address, lat, lng, description or "Owner-submitted PG listing.",
+                name, city, locality, address, lat, lng, description,
                 gender, food_inc, (data.get("food_notes") or "").strip() or None,
                 1 if data.get("meals_breakfast") else 0,
                 1 if data.get("meals_lunch") else 0,
@@ -936,6 +1130,7 @@ def _validate_and_save_pg_payload(
                 (data.get("refund_policy") or "").strip() or None,
                 (data.get("rules_text") or "").strip() or None,
                 contact_phone, contact_whatsapp, contact_email, official_website,
+                now, geo_note, photo_rights, ait_dist, is_near_ait,
                 json.dumps(images), now, pg_id,
             ),
         )
@@ -955,6 +1150,18 @@ def _validate_and_save_pg_payload(
     for slug in (data.get("amenities") or []):
         if slug in valid_slugs:
             conn.execute("INSERT OR IGNORE INTO pg_amenities (pg_id, amenity_slug) VALUES (?, ?)", (pg_id, slug))
+
+    prov = {
+        "name": ("Direct Owner Submission", official_website, "owner"),
+        "address": ("Direct Owner Submission", official_website, "owner"),
+        "locality": ("Direct Owner Submission", official_website, "owner"),
+        "rooms": ("Direct Owner Submission", official_website, "owner"),
+    }
+    if contact_phone:
+        prov["contact_phone"] = ("Direct Owner Submission", official_website, "owner")
+    if official_website:
+        prov["official_website"] = ("Direct Owner Submission", official_website, "owner")
+    record_field_sources(conn, pg_id, prov, fetched_at=now)
 
     conn.commit()
     return pg_id, None
@@ -1176,23 +1383,126 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             localities = [dict(r) for r in conn.execute("SELECT * FROM localities ORDER BY name ASC").fetchall()]
             for l in localities:
                 l["is_demo"] = bool(l["is_demo"])
-                cnt = conn.execute("SELECT COUNT(*) FROM pgs WHERE approval_status='approved' AND LOWER(locality)=LOWER(?)", (l["name"],)).fetchone()[0]
+                cnt = conn.execute(
+                    "SELECT COUNT(*) FROM pgs WHERE approval_status='approved' AND LOWER(locality)=LOWER(?)",
+                    (l["name"],),
+                ).fetchone()[0]
                 l["listing_count"] = cnt
+                # Compute real average rent strictly from real disclosed rooms in this locality
+                for sharing_n, col in ((1, "avg_single_est"), (2, "avg_double_est"), (3, "avg_triple_est")):
+                    avg_row = conn.execute(
+                        """
+                        SELECT ROUND(AVG(r.monthly_rent))
+                        FROM pg_rooms r
+                        JOIN pgs p ON p.id = r.pg_id
+                        WHERE p.approval_status = 'approved'
+                          AND p.is_demo = 0
+                          AND LOWER(p.locality) = LOWER(?)
+                          AND r.sharing_count = ?
+                          AND r.monthly_rent IS NOT NULL
+                        """,
+                        (l["name"], sharing_n),
+                    ).fetchone()
+                    if avg_row and avg_row[0] is not None:
+                        l[col] = int(avg_row[0])
+                        l["is_demo"] = False
+                    elif not DEMO_MODE:
+                        l[col] = None
             landmarks = [dict(r) for r in conn.execute("SELECT * FROM landmarks ORDER BY type, name").fetchall()]
             for lm in landmarks:
                 lm["is_demo"] = bool(lm["is_demo"])
             amenities = [dict(r) for r in conn.execute("SELECT * FROM amenities WHERE active = 1 ORDER BY category, label").fetchall()]
-            cities = [r[0] for r in conn.execute("SELECT DISTINCT city FROM localities ORDER BY city").fetchall()]
+            src_rows = conn.execute(
+                "SELECT COALESCE(source_name, 'Not disclosed') AS source_name, COUNT(*) AS count FROM pgs WHERE approval_status='approved' GROUP BY source_name ORDER BY count DESC"
+            ).fetchall()
+            demo_listing_count = conn.execute("SELECT COUNT(*) FROM pgs WHERE approval_status='approved' AND is_demo = 1").fetchone()[0]
+            real_listing_count = conn.execute("SELECT COUNT(*) FROM pgs WHERE approval_status='approved' AND is_demo = 0").fetchone()[0]
+            ait_count = conn.execute("SELECT COUNT(*) FROM pgs WHERE approval_status='approved' AND near_ait = 1").fetchone()[0]
+            ait_lm = conn.execute("SELECT id FROM landmarks WHERE name = ? LIMIT 1", (AIT_CAMPUS_FULL_NAME,)).fetchone()
             return self.send_json({
-                "cities": cities or ["Bengaluru"],
+                "cities": ["Bengaluru"],
                 "localities": localities,
                 "landmarks": landmarks,
                 "amenities": amenities,
                 "verification_meta": VERIFICATION_META,
+                "owner_confirmation_statuses": list(OWNER_CONFIRMATION_STATUSES),
+                "sources": [dict(r) for r in src_rows],
+                "real_listing_count": int(real_listing_count),
+                "demo_listing_count": int(demo_listing_count),
+                "has_demo_listings": demo_listing_count > 0,
                 "demo_mode": DEMO_MODE,
+                "ait_campus": {
+                    "slug": AIT_COLLECTION_SLUG,
+                    "name": AIT_CAMPUS_NAME,
+                    "full_name": AIT_CAMPUS_FULL_NAME,
+                    "address": AIT_CAMPUS_ADDRESS,
+                    "lat": AIT_CAMPUS_LAT,
+                    "lng": AIT_CAMPUS_LNG,
+                    "osm_url": AIT_CAMPUS_OSM_URL,
+                    "radius_km": AIT_RADIUS_KM,
+                    "landmark_id": int(ait_lm["id"]) if ait_lm else None,
+                    "subareas": AIT_PRIORITY_SUBAREAS,
+                    "listing_count": int(ait_count),
+                },
                 "google_oauth_enabled": bool(GOOGLE_CLIENT_ID),
                 "sms_gateway_enabled": bool(SMS_API_KEY),
                 "llm_enabled": bool(GEMINI_API_KEY or OPENAI_API_KEY),
+            })
+
+        if path == "/api/collections/acharya-institute":
+            merged_params = dict(params)
+            merged_params["near_ait"] = ["1"]
+            merged_params.setdefault("sort", ["distance_ait"])
+            merged_params.setdefault("limit", ["100"])
+            items, meta = query_pgs(conn, merged_params, user_id=uid)
+
+            all_ait_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, gender_category, verification_status, distance_from_ait_km, ait_walking_distance_km, ait_driving_distance_km, contact_phone, official_website, contact_email FROM pgs WHERE approval_status='approved' AND near_ait = 1"
+                ).fetchall()
+            ]
+            rent_count = conn.execute(
+                "SELECT COUNT(DISTINCT p.id) FROM pgs p JOIN pg_rooms r ON r.pg_id = p.id WHERE p.approval_status='approved' AND p.near_ait = 1 AND r.monthly_rent IS NOT NULL"
+            ).fetchone()[0]
+            stats = {
+                "total_within_5km": len(all_ait_rows),
+                "within_1km": sum(1 for r in all_ait_rows if (r.get("distance_from_ait_km") or 99) <= 1.0),
+                "within_2km": sum(1 for r in all_ait_rows if (r.get("distance_from_ait_km") or 99) <= 2.0),
+                "within_3km": sum(1 for r in all_ait_rows if (r.get("distance_from_ait_km") or 99) <= 3.0),
+                "boys": sum(1 for r in all_ait_rows if r.get("gender_category") == "boys"),
+                "girls": sum(1 for r in all_ait_rows if r.get("gender_category") == "girls"),
+                "unisex": sum(1 for r in all_ait_rows if r.get("gender_category") == "unisex"),
+                "not_disclosed": sum(1 for r in all_ait_rows if r.get("gender_category") == "not_disclosed"),
+                "with_route_data": sum(1 for r in all_ait_rows if r.get("ait_walking_distance_km") is not None or r.get("ait_driving_distance_km") is not None),
+                "with_contact": sum(1 for r in all_ait_rows if r.get("contact_phone") or r.get("official_website") or r.get("contact_email")),
+                "with_rent": int(rent_count),
+                "source_listed": sum(1 for r in all_ait_rows if r.get("verification_status") == "source_listed"),
+                "owner_confirmed": sum(1 for r in all_ait_rows if r.get("verification_status") == "owner_confirmed"),
+                "physically_verified": sum(1 for r in all_ait_rows if r.get("verification_status") == "physically_verified"),
+                "needs_update": sum(1 for r in all_ait_rows if r.get("verification_status") == "needs_update"),
+            }
+            return self.send_json({
+                "collection": {
+                    "slug": AIT_COLLECTION_SLUG,
+                    "title": "PGs Near Acharya Institute of Technology",
+                    "subtitle": "Soladevanahalli, Hesaraghatta Road, Bengaluru – 560107",
+                    "campus": {
+                        "name": AIT_CAMPUS_NAME,
+                        "full_name": AIT_CAMPUS_FULL_NAME,
+                        "address": AIT_CAMPUS_ADDRESS,
+                        "lat": AIT_CAMPUS_LAT,
+                        "lng": AIT_CAMPUS_LNG,
+                        "osm_url": AIT_CAMPUS_OSM_URL,
+                        "radius_km": AIT_RADIUS_KM,
+                    },
+                    "disambiguation_note": "Strictly scoped to Acharya Institute of Technology (AIT), Soladevanahalli, Bengaluru 560107 — not other Acharya institutions.",
+                    "subareas": AIT_PRIORITY_SUBAREAS,
+                    "attribution": "Listing data: © OpenStreetMap contributors (ODbL). Route distances: OSRM / OpenStreetMap. Missing rent, deposit, meals, or photos are marked Not disclosed.",
+                },
+                "stats": stats,
+                "items": items,
+                "meta": meta,
             })
 
         if path == "/api/pgs":
@@ -1310,13 +1620,70 @@ class NammaStayHandler(BaseHTTPRequestHandler):
                 "total_users": conn.execute("SELECT COUNT(*) FROM users").fetchone()[0],
                 "total_owners": conn.execute("SELECT COUNT(*) FROM users WHERE role = 'owner'").fetchone()[0],
                 "total_pgs": conn.execute("SELECT COUNT(*) FROM pgs").fetchone()[0],
+                "real_listings": conn.execute("SELECT COUNT(*) FROM pgs WHERE is_demo = 0").fetchone()[0],
                 "pending_approvals": conn.execute("SELECT COUNT(*) FROM pgs WHERE approval_status = 'pending'").fetchone()[0],
-                "verified_listings": conn.execute("SELECT COUNT(*) FROM pgs WHERE verification_status = 'verified' AND approval_status = 'approved'").fetchone()[0],
+                "source_listed": conn.execute("SELECT COUNT(*) FROM pgs WHERE verification_status = 'source_listed' AND approval_status = 'approved'").fetchone()[0],
+                "owner_confirmed": conn.execute("SELECT COUNT(*) FROM pgs WHERE verification_status = 'owner_confirmed' AND approval_status = 'approved'").fetchone()[0],
+                "physically_verified": conn.execute("SELECT COUNT(*) FROM pgs WHERE verification_status = 'physically_verified' AND approval_status = 'approved'").fetchone()[0],
+                "verified_listings": conn.execute("SELECT COUNT(*) FROM pgs WHERE verification_status = 'physically_verified' AND approval_status = 'approved'").fetchone()[0],
+                "needs_update": conn.execute("SELECT COUNT(*) FROM pgs WHERE verification_status = 'needs_update'").fetchone()[0],
+                "rejected": conn.execute("SELECT COUNT(*) FROM pgs WHERE verification_status = 'rejected'").fetchone()[0],
+                "deactivated": conn.execute("SELECT COUNT(*) FROM pgs WHERE approval_status IN ('deactivated', 'rejected', 'suspended')").fetchone()[0],
+                "unconfirmed_contacts": conn.execute("SELECT COUNT(*) FROM property_contacts WHERE confirmation_status = 'unconfirmed'").fetchone()[0],
+                "confirmed_contacts": conn.execute("SELECT COUNT(*) FROM property_contacts WHERE confirmation_status = 'confirmed'").fetchone()[0],
                 "reported_open": conn.execute("SELECT COUNT(*) FROM reports WHERE status = 'open'").fetchone()[0],
                 "pending_reviews": conn.execute("SELECT COUNT(*) FROM reviews WHERE status = 'pending'").fetchone()[0],
                 "demo_listings": conn.execute("SELECT COUNT(*) FROM pgs WHERE is_demo = 1").fetchone()[0],
+                "ingestion_runs_count": conn.execute("SELECT COUNT(*) FROM ingestion_runs").fetchone()[0],
             }
             return self.send_json({"stats": stats})
+
+        if path == "/api/admin/contacts":
+            if not self.require_auth(conn, roles=("admin",)):
+                return
+            rows = conn.execute(
+                """
+                SELECT pc.*, p.name AS pg_name, p.locality AS pg_locality, p.approval_status AS pg_approval
+                FROM property_contacts pc
+                JOIN pgs p ON p.id = pc.pg_id
+                ORDER BY CASE pc.confirmation_status WHEN 'unconfirmed' THEN 0 WHEN 'confirmed' THEN 1 ELSE 2 END, pc.id DESC
+                """
+            ).fetchall()
+            return self.send_json({"items": [dict(r) for r in rows]})
+
+        if path == "/api/admin/verification-records":
+            if not self.require_auth(conn, roles=("admin",)):
+                return
+            rows = conn.execute(
+                """
+                SELECT vr.*, p.name AS pg_name, u.name AS verified_by_name
+                FROM verification_records vr
+                JOIN pgs p ON p.id = vr.pg_id
+                LEFT JOIN users u ON u.id = vr.verified_by_user_id
+                ORDER BY vr.id DESC LIMIT 60
+                """
+            ).fetchall()
+            return self.send_json({"items": [dict(r) for r in rows]})
+
+        if path == "/api/admin/owner-submissions":
+            if not self.require_auth(conn, roles=("admin",)):
+                return
+            rows = conn.execute(
+                """
+                SELECT os.*, p.name AS pg_name, u.name AS owner_name
+                FROM owner_submissions os
+                LEFT JOIN pgs p ON p.id = os.pg_id
+                LEFT JOIN users u ON u.id = os.owner_user_id
+                ORDER BY os.id DESC LIMIT 50
+                """
+            ).fetchall()
+            return self.send_json({"items": [dict(r) for r in rows]})
+
+        if path == "/api/admin/ingestion-runs":
+            if not self.require_auth(conn, roles=("admin",)):
+                return
+            rows = conn.execute("SELECT * FROM ingestion_runs ORDER BY id DESC LIMIT 30").fetchall()
+            return self.send_json({"items": [dict(r) for r in rows]})
 
         if path == "/api/admin/pgs":
             if not self.require_auth(conn, roles=("admin",)):
@@ -1735,10 +2102,60 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             pg_id, err = _validate_and_save_pg_payload(conn, data, owner_id=u["id"])
             if err:
                 return self.send_json({"error": err}, 400)
+            now = utc_now_iso()
+            conn.execute(
+                "INSERT INTO owner_submissions (pg_id, owner_user_id, payload_json, approval_status, submitted_at) VALUES (?, ?, ?, 'pending', ?)",
+                (pg_id, u["id"], json.dumps(data), now),
+            )
+            if data.get("contact_phone"):
+                add_property_contact(conn, pg_id, "phone", str(data["contact_phone"]), label="Owner submitted", source_name="Direct Owner Submission", confirmation_status="unconfirmed")
+            if data.get("contact_whatsapp"):
+                add_property_contact(conn, pg_id, "whatsapp", str(data["contact_whatsapp"]), label="Owner WhatsApp", source_name="Direct Owner Submission", confirmation_status="unconfirmed")
+            if data.get("contact_email"):
+                add_property_contact(conn, pg_id, "email", str(data["contact_email"]), label="Owner email", source_name="Direct Owner Submission", confirmation_status="unconfirmed")
+            if data.get("official_website"):
+                add_property_contact(conn, pg_id, "website", str(data["official_website"]), label="Official website", source_name="Direct Owner Submission", confirmation_status="unconfirmed")
+            for img_url in (data.get("images") or []):
+                if str(img_url).strip().startswith(("/uploads/", "https://", "http://")):
+                    conn.execute(
+                        "INSERT INTO property_images (pg_id, image_url, category, rights_status, source_name, attribution, is_active, created_at) VALUES (?, ?, 'general', 'owner_submitted', 'Direct Owner Submission', 'Uploaded by property owner', 1, ?)",
+                        (pg_id, str(img_url).strip(), now),
+                    )
+            log_verification_record(conn, pg_id, "pending_review", method="owner_submission", admin_notes="New owner submission awaiting moderation.", verified_by_user_id=u["id"])
             log_audit(conn, u["id"], "create_pg", "pg", pg_id, f"Submitted new listing: {data.get('name')}")
             conn.commit()
             row = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
             return self.send_json({"item": hydrate_pg(conn, row), "message": "Listing submitted! It is queued for admin approval and verification."}, 201)
+
+        # Admin: Merge duplicate PG record into target PG record
+        if path == "/api/admin/pgs/merge":
+            u = self.require_auth(conn, roles=("admin",))
+            if not u:
+                return
+            src_id = safe_int(data.get("source_pg_id"))
+            tgt_id = safe_int(data.get("target_pg_id"))
+            if not src_id or not tgt_id or src_id == tgt_id:
+                return self.send_json({"error": "Provide distinct source_pg_id and target_pg_id."}, 400)
+            src = conn.execute("SELECT * FROM pgs WHERE id = ?", (src_id,)).fetchone()
+            tgt = conn.execute("SELECT * FROM pgs WHERE id = ?", (tgt_id,)).fetchone()
+            if not src or not tgt:
+                return self.send_json({"error": "Source or target listing not found."}, 404)
+            # Migrate child records safely without overwriting existing target values
+            conn.execute("UPDATE pg_rooms SET pg_id = ? WHERE pg_id = ?", (tgt_id, src_id))
+            conn.execute("INSERT OR IGNORE INTO pg_amenities (pg_id, amenity_slug) SELECT ?, amenity_slug FROM pg_amenities WHERE pg_id = ?", (tgt_id, src_id))
+            conn.execute("INSERT OR IGNORE INTO property_contacts (pg_id, contact_type, value, label, source_name, source_url, confirmation_status, confirmed_at, created_at) SELECT ?, contact_type, value, label, source_name, source_url, confirmation_status, confirmed_at, created_at FROM property_contacts WHERE pg_id = ?", (tgt_id, src_id))
+            conn.execute("UPDATE property_images SET pg_id = ? WHERE pg_id = ?", (tgt_id, src_id))
+            conn.execute("UPDATE reviews SET pg_id = ? WHERE pg_id = ?", (tgt_id, src_id))
+            conn.execute("INSERT OR IGNORE INTO pg_field_sources (pg_id, field_name, source_name, source_url, confidence, fetched_at) SELECT ?, field_name, source_name, source_url, confidence, fetched_at FROM pg_field_sources WHERE pg_id = ?", (tgt_id, src_id))
+            conn.execute(
+                "UPDATE pgs SET approval_status = 'deactivated', verification_status = 'rejected', merged_into_pg_id = ?, verification_notes = ?, last_updated_at = ? WHERE id = ?",
+                (tgt_id, f"Merged as duplicate into PG #{tgt_id} ({tgt['name']}).", utc_now_iso(), src_id),
+            )
+            log_verification_record(conn, src_id, "rejected", method="duplicate_merge", admin_notes=f"Merged into #{tgt_id}", verified_by_user_id=u["id"])
+            log_audit(conn, u["id"], "merge_pg", "pg", tgt_id, f"Merged duplicate PG #{src_id} ({src['name']}) into #{tgt_id} ({tgt['name']})")
+            conn.commit()
+            row = conn.execute("SELECT * FROM pgs WHERE id = ?", (tgt_id,)).fetchone()
+            return self.send_json({"message": f"Merged '{src['name']}' into '{tgt['name']}'.", "target": hydrate_pg(conn, row)})
 
         # Owner: Upload Image (base64 JSON upload)
         if path == "/api/owner/upload-image":
@@ -1761,6 +2178,16 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
             (UPLOADS_DIR / filename).write_bytes(raw_bytes)
             return self.send_json({"url": f"/uploads/{filename}", "message": "Photo uploaded."}, 201)
+
+        # Admin: Purge all illustrative demo records
+        if path == "/api/admin/purge-demo":
+            u = self.require_auth(conn, roles=("admin",))
+            if not u:
+                return
+            res = purge_demo_data(conn)
+            log_audit(conn, u["id"], "purge_demo_data", "system", 0, json.dumps(res))
+            conn.commit()
+            return self.send_json({"message": "Removed all illustrative demo records.", **res})
 
         # Admin: Create Amenity
         if path == "/api/admin/amenities":
@@ -1842,26 +2269,84 @@ class NammaStayHandler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "Listing not found."}, 404)
             approval = data.get("approval_status", existing["approval_status"])
             verification = data.get("verification_status", existing["verification_status"])
-            if approval not in ("approved", "pending", "rejected", "suspended"):
-                return self.send_json({"error": "Invalid approval_status."}, 400)
+            owner_conf = data.get("owner_confirmation_status", existing["owner_confirmation_status"])
+            if approval not in APPROVAL_STATUSES:
+                return self.send_json({"error": f"Invalid approval_status. Must be one of {APPROVAL_STATUSES}."}, 400)
             if verification not in VERIFICATION_META:
-                return self.send_json({"error": "Invalid verification_status."}, 400)
+                return self.send_json({"error": f"Invalid verification_status. Must be one of {VERIFICATION_STATUSES}."}, 400)
+            if owner_conf not in OWNER_CONFIRMATION_STATUSES:
+                return self.send_json({"error": "Invalid owner_confirmation_status."}, 400)
             notes = data.get("verification_notes", existing["verification_notes"])
             is_featured = 1 if data.get("is_featured", existing["is_featured"]) else 0
             featured_label = (data.get("featured_label") or ("Sponsored / Featured" if is_featured else "")).strip() or None
-            verified_at = utc_now_iso() if (verification == "verified" and existing["verification_status"] != "verified") else existing["verified_at"]
+            if verification == "owner_confirmed" and owner_conf == "unconfirmed":
+                owner_conf = "owner_confirmed"
+            verified_at = utc_now_iso() if (verification == "physically_verified" and existing["verification_status"] != "physically_verified") else existing["verified_at"]
+            owner_conf_at = utc_now_iso() if (owner_conf == "owner_confirmed" and existing["owner_confirmation_status"] != "owner_confirmed") else existing["owner_confirmed_at"]
             conn.execute(
                 """
-                UPDATE pgs SET approval_status = ?, verification_status = ?, verification_notes = ?,
-                               is_featured = ?, featured_label = ?, verified_at = ?, last_updated_at = ?
+                UPDATE pgs SET approval_status = ?, verification_status = ?, owner_confirmation_status = ?,
+                               owner_confirmed_at = ?, verification_notes = ?, is_featured = ?, featured_label = ?,
+                               verified_at = ?, last_updated_at = ?
                 WHERE id = ?
                 """,
-                (approval, verification, notes, is_featured, featured_label, verified_at, utc_now_iso(), pg_id),
+                (approval, verification, owner_conf, owner_conf_at, notes, is_featured, featured_label, verified_at, utc_now_iso(), pg_id),
             )
-            log_audit(conn, u["id"], "admin_update_pg", "pg", pg_id, f"approval={approval}, verification={verification}, featured={is_featured}")
+            if verification != existing["verification_status"] or approval != existing["approval_status"]:
+                log_verification_record(
+                    conn,
+                    pg_id,
+                    verification,
+                    method=data.get("verification_method") or "admin_review",
+                    evidence=data.get("verification_evidence"),
+                    admin_notes=notes,
+                    verified_by_user_id=u["id"],
+                )
+            log_audit(conn, u["id"], "admin_update_pg", "pg", pg_id, f"approval={approval}, verification={verification}, owner_conf={owner_conf}, featured={is_featured}")
             conn.commit()
             row = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
             return self.send_json({"item": hydrate_pg(conn, row), "message": "Listing updated."})
+
+        m_ct = re.fullmatch(r"/api/admin/contacts/(\d+)", path)
+        if m_ct:
+            u = self.require_auth(conn, roles=("admin",))
+            if not u:
+                return
+            ct_id = int(m_ct.group(1))
+            status = data.get("confirmation_status")
+            if status not in ("unconfirmed", "confirmed", "rejected"):
+                return self.send_json({"error": "Invalid confirmation_status."}, 400)
+            row = conn.execute("SELECT * FROM property_contacts WHERE id = ?", (ct_id,)).fetchone()
+            if not row:
+                return self.send_json({"error": "Contact record not found."}, 404)
+            now = utc_now_iso()
+            conn.execute(
+                "UPDATE property_contacts SET confirmation_status = ?, confirmed_at = ? WHERE id = ?",
+                (status, now if status == "confirmed" else None, ct_id),
+            )
+            log_audit(conn, u["id"], "confirm_contact", "contact", ct_id, f"PG #{row['pg_id']} {row['contact_type']}={row['value']} -> {status}")
+            conn.commit()
+            updated = conn.execute("SELECT * FROM property_contacts WHERE id = ?", (ct_id,)).fetchone()
+            return self.send_json({"item": dict(updated)})
+
+        m_img = re.fullmatch(r"/api/admin/images/(\d+)", path)
+        if m_img:
+            u = self.require_auth(conn, roles=("admin",))
+            if not u:
+                return
+            img_id = int(m_img.group(1))
+            rights = data.get("rights_status")
+            if rights and rights not in ("owner_submitted", "licensed", "illustrative", "unverified"):
+                return self.send_json({"error": "Invalid rights_status."}, 400)
+            existing = conn.execute("SELECT * FROM property_images WHERE id = ?", (img_id,)).fetchone()
+            if not existing:
+                return self.send_json({"error": "Image record not found."}, 404)
+            conn.execute(
+                "UPDATE property_images SET rights_status = ?, is_active = ? WHERE id = ?",
+                (rights or existing["rights_status"], 1 if data.get("is_active", existing["is_active"]) else 0, img_id),
+            )
+            conn.commit()
+            return self.send_json({"id": img_id, "updated": True})
 
         m_usr = re.fullmatch(r"/api/admin/users/(\d+)", path)
         if m_usr:
@@ -1942,6 +2427,7 @@ class NammaStayHandler(BaseHTTPRequestHandler):
 def main() -> None:
     conn = get_connection()
     init_schema(conn)
+    migrate_schema(conn)
     seed_database(conn)
     conn.close()
 

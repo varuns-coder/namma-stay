@@ -23,21 +23,34 @@ export function renderInteractiveMap(container, {
   localities = [],
   selectedPgId = null,
   activeLandmarkId = null,
+  focusCenter = null,
+  radiusKmRings = [],
   height = "580px",
   onSelectPg = null,
   onOpenPg = null,
 }) {
-  // Bengaluru bounding box covering all localities + padding
+  // Default bounding box covering Bengaluru localities or focused campus radius
   const allPts = [
     ...pgs.map((p) => ({ lat: p.lat, lng: p.lng })),
     ...landmarks.map((l) => ({ lat: l.lat, lng: l.lng })),
-    ...localities.map((l) => ({ lat: l.lat, lng: l.lng })),
+    ...(focusCenter ? [focusCenter] : localities.map((l) => ({ lat: l.lat, lng: l.lng }))),
   ].filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng));
 
-  const minLat = allPts.length ? Math.min(...allPts.map((p) => p.lat)) - 0.025 : 12.82;
-  const maxLat = allPts.length ? Math.max(...allPts.map((p) => p.lat)) + 0.025 : 13.08;
-  const minLng = allPts.length ? Math.min(...allPts.map((p) => p.lng)) - 0.03 : 77.48;
-  const maxLng = allPts.length ? Math.max(...allPts.map((p) => p.lng)) + 0.03 : 77.78;
+  let minLat, maxLat, minLng, maxLng;
+  if (focusCenter && Number.isFinite(focusCenter.lat) && Number.isFinite(focusCenter.lng)) {
+    const padLat = focusCenter.padLat ?? 0.025;
+    const padLng = focusCenter.padLng ?? 0.032;
+    const pts = allPts.length ? allPts : [focusCenter];
+    minLat = Math.min(focusCenter.lat - padLat, ...pts.map((p) => p.lat)) - 0.004;
+    maxLat = Math.max(focusCenter.lat + padLat, ...pts.map((p) => p.lat)) + 0.004;
+    minLng = Math.min(focusCenter.lng - padLng, ...pts.map((p) => p.lng)) - 0.005;
+    maxLng = Math.max(focusCenter.lng + padLng, ...pts.map((p) => p.lng)) + 0.005;
+  } else {
+    minLat = allPts.length ? Math.min(...allPts.map((p) => p.lat)) - 0.02 : 12.78;
+    maxLat = allPts.length ? Math.max(...allPts.map((p) => p.lat)) + 0.02 : 13.16;
+    minLng = allPts.length ? Math.min(...allPts.map((p) => p.lng)) - 0.025 : 77.46;
+    maxLng = allPts.length ? Math.max(...allPts.map((p) => p.lng)) + 0.025 : 77.80;
+  }
 
   const W = 900;
   const H = 600;
@@ -75,8 +88,27 @@ export function renderInteractiveMap(container, {
       gridLines.push(`<line x1="0" y1="${gy}" x2="${W}" y2="${gy}" stroke="#dce7e2" stroke-width="1"/>`);
     }
 
+    // Optional km radius rings centered on focusCenter (e.g. AIT campus 1 km & 5 km)
+    let ringsMarkup = "";
+    if (focusCenter && radiusKmRings.length) {
+      const [cx, cy] = project(focusCenter.lat, focusCenter.lng);
+      ringsMarkup = radiusKmRings.map((km) => {
+        const dLat = km / 111.32;
+        const dLng = km / (111.32 * Math.cos((focusCenter.lat * Math.PI) / 180));
+        const [ex] = project(focusCenter.lat, focusCenter.lng + dLng);
+        const [, ey] = project(focusCenter.lat + dLat, focusCenter.lng);
+        const rx = Math.abs(ex - cx);
+        const ry = Math.abs(ey - cy);
+        return `
+          <g pointer-events="none">
+            <ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="rgba(15,92,84,0.035)" stroke="rgba(15,92,84,0.32)" stroke-width="1.5" stroke-dasharray="6 5"/>
+            <text x="${cx + rx * 0.7}" y="${cy - ry * 0.7}" font-size="11" font-weight="700" fill="#0f5c54">${km} km</text>
+          </g>`;
+      }).join("");
+    }
+
     // Locality soft zone blobs & labels
-    const locMarkup = localities.map((l) => {
+    const locMarkup = (focusCenter ? localities.filter((l) => l.lat >= minLat && l.lat <= maxLat && l.lng >= minLng && l.lng <= maxLng) : localities).map((l) => {
       const [x, y] = project(l.lat, l.lng);
       return `
         <g pointer-events="none">
@@ -113,7 +145,7 @@ export function renderInteractiveMap(container, {
       const priceLabel = pg.pricing?.estimated_monthly_total
         ? `₹${Math.round(pg.pricing.estimated_monthly_total / 1000 * 10) / 10}k`
         : (pg.pricing?.min_rent ? `₹${Math.round(pg.pricing.min_rent / 1000 * 10) / 10}k` : "PG");
-      const bg = isSel ? "#c96a2b" : (pg.verification_status === "verified" ? "#0f5c54" : "#254440");
+      const bg = isSel ? "#c96a2b" : (pg.verification_status === "physically_verified" ? "#0e7a55" : (pg.verification_status === "owner_confirmed" ? "#0f5c54" : "#3a5550"));
       return `
         <g class="map-pg-pin" data-pg-id="${pg.id}" transform="translate(${x}, ${y})" style="cursor:pointer;">
           ${isSel ? `<circle r="22" fill="rgba(201,106,43,0.22)"/>` : ""}
@@ -129,17 +161,18 @@ export function renderInteractiveMap(container, {
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.5rem;">
           <div>
             <div style="font-weight:700;font-size:0.95rem;line-height:1.25;">${esc(selPg.name)}</div>
-            <div class="text-xs muted" style="margin-top:0.15rem;">${esc(selPg.locality)} · ${esc(selPg.gender_category)}</div>
+            <div class="text-xs muted" style="margin-top:0.15rem;">${esc(selPg.locality)} · ${esc(selPg.gender_category === "not_disclosed" ? "Not disclosed" : selPg.gender_category)}</div>
           </div>
           <button type="button" data-close-pop style="border:none;background:var(--surface-alt);width:24px;height:24px;border-radius:50%;">&times;</button>
         </div>
         <div style="margin:0.55rem 0;display:flex;align-items:baseline;justify-content:space-between;gap:0.5rem;">
           <div>
-            <span style="font-weight:800;color:var(--brand);font-size:1.02rem;" class="tabular">${fmtINR(selPg.pricing?.min_rent)}/mo</span>
+            <span style="font-weight:800;color:var(--brand);font-size:1.02rem;" class="tabular">${selPg.pricing?.min_rent != null ? `${fmtINR(selPg.pricing.min_rent)}/mo` : "Not disclosed"}</span>
             <span class="text-xs muted">base rent</span>
           </div>
-          ${selPg.distance_km != null ? `<span class="badge badge-warning">~${selPg.distance_km} km est.</span>` : ""}
+          ${selPg.ait_walking_distance_km != null && focusCenter ? `<span class="badge badge-success">Walk ${selPg.ait_walking_distance_km} km</span>` : (selPg.distance_km != null ? `<span class="badge badge-warning">~${selPg.distance_km} km est.</span>` : "")}
         </div>
+        ${selPg.ait_driving_distance_km != null && focusCenter ? `<div class="text-xs muted" style="margin-bottom:0.35rem;">Drive from AIT: <strong>${selPg.ait_driving_distance_km} km</strong> (~${selPg.ait_driving_duration_min || "?"} min) · Straight-line: ${selPg.distance_from_ait_km} km</div>` : ""}
         <div class="text-xs muted" style="margin-bottom:0.65rem;">
           Est. total: <strong>${selPg.pricing?.estimated_monthly_total != null ? fmtINR(selPg.pricing.estimated_monthly_total) + "/mo" + (selPg.pricing.is_partial ? " (partial)" : "") : "Not disclosed"}</strong>
         </div>
@@ -152,6 +185,7 @@ export function renderInteractiveMap(container, {
         <svg class="map-svg" viewBox="${viewX} ${viewY} ${viewW} ${viewH}" role="img" aria-label="Interactive Bengaluru PG Locality Map">
           <rect x="${viewX - 200}" y="${viewY - 200}" width="${viewW + 400}" height="${viewH + 400}" fill="#eaf2ef"/>
           ${gridLines.join("")}
+          ${ringsMarkup}
           ${locMarkup}
           ${distLine}
           ${lmMarkup}
@@ -163,12 +197,13 @@ export function renderInteractiveMap(container, {
           <button type="button" class="map-ctrl-btn" data-zoom="reset" title="Reset view" aria-label="Reset map" style="font-size:0.75rem;">&#8634;</button>
         </div>
         <div class="map-legend">
-          <span><i class="legend-dot" style="background:#0f5c54"></i>Verified PG</span>
-          <span><i class="legend-dot" style="background:#254440"></i>PG Listing</span>
+          <span><i class="legend-dot" style="background:#0e7a55"></i>Physically Verified</span>
+          <span><i class="legend-dot" style="background:#0f5c54"></i>Owner Confirmed</span>
+          <span><i class="legend-dot" style="background:#3a5550"></i>Source Listed</span>
           <span><i class="legend-dot" style="background:#c96a2b"></i>Metro</span>
           <span><i class="legend-dot" style="background:#2b6cb0"></i>College</span>
           <span><i class="legend-dot" style="background:#7c3aed"></i>Office</span>
-          <span class="muted">Demo schematic coordinates · Straight-line distances</span>
+          <span class="muted">&copy; OpenStreetMap contributors (ODbL) · Straight-line est.</span>
         </div>
         ${popoverHtml}
       </div>

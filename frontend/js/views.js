@@ -7,6 +7,7 @@ import {
   mountAuthUI,
   openLightbox,
   openReportModal,
+  ownerConfirmationLabel,
   pgCard,
   pricingBreakdownCard,
   renderEmptyState,
@@ -34,8 +35,18 @@ export async function renderHomeView(root, ctx) {
     recent = rRes.items || [];
   } catch {}
 
-  const localities = (meta.localities || []).slice(0, 8);
+  const allLocalities = meta.localities || [];
+  const featuredLocNames = [
+    "Hebbal", "Nagavara", "Manyata Tech Park", "Yelahanka",
+    "HSR Layout", "Koramangala", "BTM Layout", "Marathahalli",
+    "Whitefield", "Bellandur", "Electronic City", "Indiranagar",
+    "Brookefield", "Sarjapur Road",
+  ];
+  const localities = featuredLocNames
+    .map((n) => allLocalities.find((l) => l.name === n))
+    .filter(Boolean);
   const landmarks = meta.landmarks || [];
+  const isDemoMode = Boolean(meta.has_demo_listings || meta.demo_mode);
 
   root.innerHTML = `
     <section class="hero">
@@ -73,10 +84,11 @@ export async function renderHomeView(root, ctx) {
 
           <div class="hero-quick-links">
             <span>Popular:</span>
+            <button type="button" class="chip active" data-nav="/acharya-institute">${icon("compass")} Near Acharya Institute (AIT)</button>
             <button type="button" class="chip" data-quick-loc="Koramangala">Koramangala</button>
             <button type="button" class="chip" data-quick-loc="Indiranagar">Indiranagar</button>
             <button type="button" class="chip" data-quick-loc="HSR Layout">HSR Layout</button>
-            <button type="button" class="chip" data-quick-loc="BTM Layout">BTM Layout</button>
+            <button type="button" class="chip" data-quick-loc="Soladevanahalli">Soladevanahalli</button>
             <button type="button" class="chip" data-quick-lm="${landmarks.find((l) => l.type === "metro")?.id || ""}">Near Metro</button>
           </div>
         </div>
@@ -87,31 +99,64 @@ export async function renderHomeView(root, ctx) {
           </div>
           <div class="hero-float-card">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
-              <strong style="font-size:0.84rem;">True Cost Preview</strong>
-              <span class="badge badge-demo">Sample</span>
+              <strong style="font-size:0.84rem;">How Cost Breakdown Works</strong>
+              <span class="badge badge-info">Format Preview</span>
             </div>
-            <div class="hero-float-row"><span>Base Rent (Double)</span><span class="tabular">₹11,000</span></div>
-            <div class="hero-float-row"><span>Food &amp; Laundry</span><span style="color:var(--ok);font-weight:600;">Included</span></div>
-            <div class="hero-float-row"><span>Electricity (fixed)</span><span class="tabular">₹600</span></div>
-            <div class="hero-float-row"><span>Maintenance</span><span class="tabular">₹500</span></div>
-            <div class="hero-float-row hero-float-total"><span>Est. Monthly Total</span><span class="tabular">₹12,100/mo</span></div>
+            <div class="hero-float-row"><span>Base Rent</span><span class="muted">Per room type</span></div>
+            <div class="hero-float-row"><span>Food Charges</span><span style="color:var(--ok);font-weight:600;">Included / Extra</span></div>
+            <div class="hero-float-row"><span>Electricity &amp; Maint.</span><span class="muted">Listed separately</span></div>
+            <div class="hero-float-row"><span>Missing Details</span><span style="color:var(--danger);font-weight:600;">Not disclosed</span></div>
+            <div class="hero-float-row hero-float-total"><span>Est. Monthly Total</span><span>Only if disclosed</span></div>
           </div>
         </div>
       </div>
     </section>
 
+    ${meta.ait_campus ? `
+    <section class="section" style="padding-top:2rem;padding-bottom:1.5rem;">
+      <div class="container">
+        <div class="ait-spotlight">
+          <div>
+            <span class="badge badge-success">${icon("compass")} Priority Locality Collection</span>
+            <h2 style="margin:0.55rem 0 0.35rem;font-size:1.55rem;">PGs Near Acharya Institute of Technology</h2>
+            <p class="text-sm muted" style="margin:0;">
+              Dedicated Soladevanahalli, Bengaluru (560107) collection within ~5 km of <strong>AIT</strong> — with actual walking &amp; driving route distances where available via OSRM/OpenStreetMap. Strictly scoped to AIT Soladevanahalli (not other Acharya institutions).
+            </p>
+            <div class="ait-subarea-chips">
+              ${(meta.ait_campus.subareas || []).map((sa) => `<span class="mini-tag">${esc(sa)}</span>`).join("")}
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:0.6rem;">
+              <button type="button" class="btn btn-primary" data-nav="/acharya-institute">Explore AIT Collection (${meta.ait_campus.listing_count || 0}) →</button>
+              <button type="button" class="btn btn-secondary" data-ait-quick-filter="1">Filter in Explore</button>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.75rem;">
+            <div class="stat-card"><div class="stat-num">${meta.ait_campus.listing_count || 0}</div><div class="stat-label">Real PGs ≤ 5 km</div></div>
+            <div class="stat-card"><div class="stat-num">5 km</div><div class="stat-label">Campus Radius</div></div>
+            <div class="stat-card" style="grid-column:span 2;"><div class="text-xs muted"><strong>Verified Campus Pin:</strong> ${esc(meta.ait_campus.address)}</div></div>
+          </div>
+        </div>
+      </div>
+    </section>` : ""}
+
     <section class="section">
       <div class="container">
         <div class="section-head">
           <div>
-            <h2>Explore Demo PG Listings</h2>
-            <p>Full transparent breakdowns inside Namma Stay. Clearly labeled illustrative data until real owner onboarding goes live.</p>
+            <h2>${isDemoMode ? "Explore Demo PG Listings" : "Explore Bengaluru PG Listings"}</h2>
+            <p>${isDemoMode
+              ? "Illustrative demo data active for development — real listings replace demo records when DEMO_MODE=false."
+              : `${meta.real_listing_count || featured.length} real Bengaluru accommodations from permitted sources (incl. OpenStreetMap ODbL). Missing rent, food, or photos are marked <strong>Not disclosed</strong>.`}</p>
           </div>
           <button type="button" class="btn btn-secondary" data-nav="/explore">View All Listings →</button>
         </div>
-        <div class="pg-grid">
-          ${featured.map((pg) => pgCard(pg, { isCompared: compareIds.includes(pg.id), compareFull: compareIds.length >= 4, compareCount: compareIds.length })).join("")}
-        </div>
+        ${featured.length
+          ? `<div class="pg-grid">${featured.map((pg) => pgCard(pg, { isCompared: compareIds.includes(pg.id), compareFull: compareIds.length >= 4, compareCount: compareIds.length })).join("")}</div>`
+          : renderEmptyState(
+              "No Bengaluru listings available yet",
+              "Namma Stay never invents PG listings. Import permitted Bengaluru records or submit a listing through the Owner Portal.",
+              `<button type="button" class="btn btn-primary btn-sm" data-nav="/owner">Submit Your PG</button>`
+            )}
       </div>
     </section>
 
@@ -148,12 +193,41 @@ export async function renderHomeView(root, ctx) {
       </div>
     </section>
 
+    ${meta.ait_campus ? `
+    <section class="section" style="padding-top:2rem;padding-bottom:1.5rem;">
+      <div class="container">
+        <div class="ait-spotlight">
+          <div>
+            <span class="badge badge-success">${icon("compass")} Priority Locality Collection</span>
+            <h2 style="margin:0.55rem 0 0.35rem;font-size:1.55rem;">PGs Near Acharya Institute of Technology</h2>
+            <p class="text-sm muted" style="margin:0;">
+              Dedicated Soladevanahalli, Bengaluru (560107) collection within ~5 km of <strong>AIT</strong> — with actual walking &amp; driving route distances where available via OSRM/OpenStreetMap. Strictly scoped to AIT Soladevanahalli (not other Acharya institutions).
+            </p>
+            <div class="ait-subarea-chips">
+              ${(meta.ait_campus.subareas || []).map((sa) => `<span class="mini-tag">${esc(sa)}</span>`).join("")}
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:0.6rem;">
+              <button type="button" class="btn btn-primary" data-nav="/acharya-institute">Explore AIT Collection (${meta.ait_campus.listing_count || 0}) →</button>
+              <button type="button" class="btn btn-secondary" data-ait-quick-filter="1">Filter in Explore</button>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.75rem;">
+            <div class="stat-card"><div class="stat-num">${meta.ait_campus.listing_count || 0}</div><div class="stat-label">Real PGs ≤ 5 km</div></div>
+            <div class="stat-card"><div class="stat-num">5 km</div><div class="stat-label">Campus Radius</div></div>
+            <div class="stat-card" style="grid-column:span 2;"><div class="text-xs muted"><strong>Verified Campus Pin:</strong> ${esc(meta.ait_campus.address)}</div></div>
+          </div>
+        </div>
+      </div>
+    </section>` : ""}
+
     <section class="section">
       <div class="container">
         <div class="section-head">
           <div>
             <h2>Popular Bengaluru Localities</h2>
-            <p>Rent ranges below are clearly labeled <strong>illustrative demo estimates</strong> — not live market statistics.</p>
+            <p>${isDemoMode
+              ? "Rent ranges below include illustrative demo estimates."
+              : "Bengaluru-only coverage. Average rent is displayed only when real disclosed room prices exist for a locality."}</p>
           </div>
           <button type="button" class="btn btn-soft" data-nav="/map">${icon("map")} Explore on Map</button>
         </div>
@@ -162,11 +236,11 @@ export async function renderHomeView(root, ctx) {
             <button type="button" class="locality-card" data-quick-loc="${esc(loc.name)}">
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <h3>${esc(loc.name)}</h3>
-                <span class="badge badge-neutral">${loc.listing_count} demo</span>
+                <span class="badge badge-neutral">${loc.listing_count} ${isDemoMode ? "demo" : (loc.listing_count === 1 ? "listing" : "listings")}</span>
               </div>
-              <p class="text-xs muted" style="margin:0;">${esc(loc.description || "")}</p>
-              <div class="locality-rent-line">Est. double: ${fmtINR(loc.avg_double_est)}/mo*</div>
-              <div class="text-xs muted" style="margin-top:0.2rem;">*Demo estimate only</div>
+              <p class="text-xs muted" style="margin:0;">${esc(loc.description || "Bengaluru locality")}</p>
+              <div class="locality-rent-line">${loc.avg_double_est != null ? `Avg double: ${fmtINR(loc.avg_double_est)}/mo${loc.is_demo ? "*" : ""}` : "Avg rent: Not disclosed"}</div>
+              <div class="text-xs muted" style="margin-top:0.2rem;">${loc.is_demo ? "*Demo estimate only" : (loc.avg_double_est != null ? "From real disclosed listings" : "Awaiting owner rent disclosures")}</div>
             </button>
           `).join("")}
         </div>
@@ -253,6 +327,9 @@ export async function renderHomeView(root, ctx) {
       if (el.dataset.quickLm) applySearch({ landmark_id: el.dataset.quickLm, sort: "distance" });
     });
   });
+  root.querySelector("[data-ait-quick-filter]")?.addEventListener("click", () => {
+    applySearch({ near_ait: "1", sort: "distance_ait" });
+  });
 }
 
 // ==================== 2. SEARCH & FILTERS ====================
@@ -283,9 +360,25 @@ export async function renderExploreView(root, ctx) {
         <div class="filter-group">
           <label class="filter-label" for="f-city">City</label>
           <select id="f-city" class="select">
-            <option value="">All Cities</option>
-            ${cities.map((c) => `<option value="${esc(c)}" ${filters.city === c ? "selected" : ""}>${esc(c)}</option>`).join("")}
+            <option value="Bengaluru" selected>Bengaluru (Karnataka)</option>
           </select>
+        </div>
+
+        <div class="filter-group" style="background:var(--brand-tint);padding:0.7rem;border-radius:10px;border:1px solid #c9e1dc;">
+          <label class="check-item" style="font-weight:700;color:var(--brand);">
+            <input type="checkbox" id="f-near-ait" ${filters.near_ait === "1" ? "checked" : ""} />
+            Near Acharya Institute (AIT)
+          </label>
+          <div style="margin-top:0.45rem;">
+            <select id="f-ait-radius" class="select" style="font-size:0.82rem;padding:0.35rem 0.55rem;">
+              <option value="" ${!filters.max_ait_km ? "selected" : ""}>Default radius (≤ 5 km)</option>
+              <option value="1" ${filters.max_ait_km === "1" ? "selected" : ""}>Within 1 km</option>
+              <option value="2" ${filters.max_ait_km === "2" ? "selected" : ""}>Within 2 km</option>
+              <option value="3" ${filters.max_ait_km === "3" ? "selected" : ""}>Within 3 km</option>
+              <option value="5" ${filters.max_ait_km === "5" ? "selected" : ""}>Within 5 km</option>
+            </select>
+          </div>
+          <a href="#/acharya-institute" data-nav="/acharya-institute" class="text-xs" style="display:inline-block;margin-top:0.35rem;font-weight:600;">Open AIT Landing Page →</a>
         </div>
 
         <div class="filter-group">
@@ -319,6 +412,7 @@ export async function renderExploreView(root, ctx) {
             <option value="boys" ${filters.gender === "boys" ? "selected" : ""}>Boys PG</option>
             <option value="girls" ${filters.gender === "girls" ? "selected" : ""}>Girls PG</option>
             <option value="unisex" ${filters.gender === "unisex" ? "selected" : ""}>Unisex / Co-Living</option>
+            <option value="not_disclosed" ${filters.gender === "not_disclosed" ? "selected" : ""}>Not disclosed</option>
           </select>
         </div>
 
@@ -348,13 +442,14 @@ export async function renderExploreView(root, ctx) {
         </div>
 
         <div class="filter-group">
-          <label class="filter-label" for="f-ver">Verification Status</label>
+          <label class="filter-label" for="f-ver">Listing Status</label>
           <select id="f-ver" class="select">
             <option value="">Any status</option>
-            <option value="verified" ${filters.verification_status === "verified" ? "selected" : ""}>Verified listing</option>
-            <option value="owner_provided" ${filters.verification_status === "owner_provided" ? "selected" : ""}>Owner-provided details</option>
-            <option value="pending" ${filters.verification_status === "pending" ? "selected" : ""}>Verification pending</option>
-            <option value="needs_update" ${filters.verification_status === "needs_update" ? "selected" : ""}>Information needs updating</option>
+            <option value="physically_verified" ${filters.verification_status === "physically_verified" ? "selected" : ""}>Physically Verified</option>
+            <option value="owner_confirmed" ${filters.verification_status === "owner_confirmed" ? "selected" : ""}>Owner Confirmed</option>
+            <option value="source_listed" ${filters.verification_status === "source_listed" ? "selected" : ""}>Source Listed</option>
+            <option value="pending_review" ${filters.verification_status === "pending_review" ? "selected" : ""}>Pending Review</option>
+            <option value="needs_update" ${filters.verification_status === "needs_update" ? "selected" : ""}>Needs Update</option>
           </select>
         </div>
 
@@ -381,6 +476,8 @@ export async function renderExploreView(root, ctx) {
             <label for="f-sort" class="text-xs muted" style="font-weight:600;">Sort by</label>
             <select id="f-sort" class="select" style="width:auto;padding:0.4rem 0.65rem;font-size:0.84rem;">
               <option value="relevance" ${(!filters.sort || filters.sort === "relevance") ? "selected" : ""}>Most relevant</option>
+              <option value="distance_ait" ${filters.sort === "distance_ait" ? "selected" : ""}>Nearest to Acharya Institute (AIT)</option>
+              <option value="distance_ait_straight" ${filters.sort === "distance_ait_straight" ? "selected" : ""}>Straight-line nearest to AIT</option>
               <option value="lowest_cost" ${filters.sort === "lowest_cost" ? "selected" : ""}>Lowest monthly cost</option>
               <option value="highest_cost" ${filters.sort === "highest_cost" ? "selected" : ""}>Highest monthly cost</option>
               <option value="recently_updated" ${filters.sort === "recently_updated" ? "selected" : ""}>Recently updated</option>
@@ -402,11 +499,15 @@ export async function renderExploreView(root, ctx) {
     const sharing = [...root.querySelectorAll("[data-f-sharing]:checked")].map((i) => i.dataset.fSharing).join(",");
     const meals = [...root.querySelectorAll("[data-f-meal]:checked")].map((i) => i.dataset.fMeal).join(",");
     const ams = [...root.querySelectorAll("[data-f-amenity]:checked")].map((i) => i.dataset.fAmenity).join(",");
+    const nearAitChecked = root.querySelector("#f-near-ait").checked;
+    const aitRad = root.querySelector("#f-ait-radius").value;
     return {
       q: root.querySelector("#f-q").value.trim(),
       city: root.querySelector("#f-city").value,
       locality: root.querySelector("#f-locality").value,
       landmark_id: root.querySelector("#f-landmark").value,
+      near_ait: (nearAitChecked || aitRad) ? "1" : "",
+      max_ait_km: aitRad,
       min_rent: root.querySelector("#f-min-rent").value.trim(),
       max_rent: root.querySelector("#f-max-rent").value.trim(),
       gender: root.querySelector("#f-gender").value,
@@ -443,7 +544,7 @@ export async function renderExploreView(root, ctx) {
         );
         grid.querySelector("#btn-empty-reset")?.addEventListener("click", () => { setFilters({}); renderExploreView(root, { ...ctx, filters: {} }); });
       } else {
-        grid.innerHTML = `<div class="pg-grid">${items.map((pg) => pgCard(pg, { isCompared: ctx.compareIds.includes(pg.id), compareFull: ctx.compareIds.length >= 4, compareCount: ctx.compareIds.length })).join("")}</div>`;
+        grid.innerHTML = `<div class="pg-grid">${items.map((pg) => pgCard(pg, { isCompared: ctx.compareIds.includes(pg.id), compareFull: ctx.compareIds.length >= 4, compareCount: ctx.compareIds.length, showAitDistance: currentFilters.near_ait === "1" || currentFilters.sort === "distance_ait" || currentFilters.sort === "distance_ait_straight" })).join("")}</div>`;
       }
     } catch (err) {
       grid.innerHTML = `<div class="callout callout-danger">${esc(err.message)}</div>`;
@@ -483,8 +584,8 @@ export async function renderMapView(root, ctx) {
     <div class="container">
       <div style="padding-top:1.5rem;display:flex;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;gap:1rem;">
         <div>
-          <h1 style="margin:0;font-size:1.75rem;">Location Intelligence &amp; Map Explorer</h1>
-          <p class="text-sm muted" style="margin:0.2rem 0 0;">Click PG pins to inspect pricing or measure straight-line distance from colleges, offices, and metro stations. <strong>Demo coordinates &amp; estimates only.</strong></p>
+          <h1 style="margin:0;font-size:1.75rem;">Bengaluru Location Intelligence &amp; Map Explorer</h1>
+          <p class="text-sm muted" style="margin:0.2rem 0 0;">Click PG pins to inspect details or measure straight-line distance from Bengaluru colleges, offices, and metro stations. <strong>&copy; OpenStreetMap contributors (ODbL).</strong></p>
         </div>
         <div style="display:flex;align-items:center;gap:0.5rem;">
           <label for="map-lm-select" class="text-xs muted" style="font-weight:600;">Measure from</label>
@@ -501,12 +602,12 @@ export async function renderMapView(root, ctx) {
       </div>
 
       <section class="detail-section" style="margin-bottom:3rem;">
-        <h2>${icon("compass")} Locality-Wise Rent Insights <span class="badge badge-demo">Illustrative Demo Estimates</span></h2>
-        <p class="text-xs muted" style="margin:-0.3rem 0 0.85rem;">Source note: Figures below are illustrative demo placeholders designed to show how verified locality medians will appear once real listing coverage is reached. Do not cite as official market statistics.</p>
+        <h2>${icon("compass")} Bengaluru Locality Rent Insights</h2>
+        <p class="text-xs muted" style="margin:-0.3rem 0 0.85rem;">Average rent figures are computed strictly from real disclosed room prices in each locality. Localities without disclosed rents show <strong>Not disclosed</strong>.</p>
         <div style="overflow-x:auto;">
           <table class="data-table">
             <thead>
-              <tr><th>Locality</th><th>Single Sharing (est.)</th><th>Double Sharing (est.)</th><th>Triple Sharing (est.)</th><th>Active Listings</th><th>Action</th></tr>
+              <tr><th>Locality</th><th>Single Sharing (avg.)</th><th>Double Sharing (avg.)</th><th>Triple Sharing (avg.)</th><th>Active Listings</th><th>Action</th></tr>
             </thead>
             <tbody>
               ${localities.map((l) => `
@@ -515,7 +616,7 @@ export async function renderMapView(root, ctx) {
                   <td class="tabular">${fmtINR(l.avg_single_est)}</td>
                   <td class="tabular">${fmtINR(l.avg_double_est)}</td>
                   <td class="tabular">${fmtINR(l.avg_triple_est)}</td>
-                  <td>${l.listing_count} demo</td>
+                  <td>${l.listing_count}${l.is_demo ? " demo" : ""}</td>
                   <td><button type="button" class="btn btn-soft btn-sm" data-map-loc="${esc(l.name)}">View PGs</button></td>
                 </tr>
               `).join("")}
@@ -602,7 +703,8 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
 
   if (ctx.setActivePg) ctx.setActivePg({ id: pg.id, name: pg.name });
 
-  const imgs = pg.images?.length ? pg.images : ["/images/pg-building-exterior.jpg"];
+  const imgs = Array.isArray(pg.images) ? pg.images : [];
+  const hasPhotos = imgs.length > 0;
   const meals = [
     pg.meals_breakfast ? "Breakfast" : null,
     pg.meals_lunch ? "Lunch" : null,
@@ -614,6 +716,7 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
   ].filter(Boolean);
 
   const baseRoomId = pg.pricing?.base_room_id;
+  const fieldSources = Array.isArray(pg.field_sources) ? pg.field_sources : [];
 
   root.innerHTML = `
     <div class="container detail-page">
@@ -631,18 +734,20 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
             ${pg.is_featured ? `<span class="badge badge-featured">${esc(pg.featured_label || "Featured")}</span>` : ""}
             <span class="badge badge-neutral">${esc(genderLabel(pg.gender_category))}</span>
             ${verificationBadge(pg.verification_status, pg.is_demo)}
+            <span class="badge badge-neutral">Owner: ${esc(ownerConfirmationLabel(pg.owner_confirmation_status))}</span>
           </div>
           <h1 class="detail-title">${esc(pg.name)}</h1>
           <div class="detail-address">
-            ${icon("pin")} <span>${esc(pg.address)}</span>
+            ${icon("pin")} <span>${esc(pg.address || `Address not disclosed · ${pg.locality}, Bengaluru`)}</span>
           </div>
         </div>
         <div class="detail-meta-right">
-          <div class="text-xs muted detail-updated">${icon("clock")} <span>Last updated: <strong>${fmtDate(pg.last_updated_at)}</strong></span></div>
+          <div class="text-xs muted detail-updated">${icon("clock")} <span>Last checked: <strong>${fmtDate(pg.source_last_checked_at || pg.last_updated_at)}</strong></span></div>
         </div>
       </div>
 
-      <!-- Gallery (accessible buttons) -->
+      <!-- Gallery (honest empty state when no rights-cleared photos exist) -->
+      ${hasPhotos ? `
       <div class="detail-gallery" role="region" aria-label="Property photographs">
         <button type="button" class="gallery-main" data-lightbox="${esc(imgs[0])}" aria-label="View full photo 1 of ${esc(pg.name)}">
           <img src="${esc(imgs[0])}" alt="${esc(pg.name)} main photo" />
@@ -656,21 +761,96 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
           </button>
         </div>
       </div>
+      ${pg.photo_rights_note ? `<div class="text-xs muted" style="margin:-0.85rem 0 1.25rem;">Photo rights: ${esc(pg.photo_rights_note)}</div>` : ""}
+      ` : `
+      <div class="detail-no-photo" role="region" aria-label="No photographs available">
+        ${icon("building")}
+        <strong>Property photographs: Not disclosed</strong>
+        <span class="text-xs muted">Namma Stay displays only owner-submitted or rights-cleared photos — never stock stand-ins on real listings.</span>
+      </div>
+      `}
 
       <div class="detail-grid">
         <div>
-          <!-- Overview -->
+          <!-- Overview & Source Provenance -->
           <section class="detail-section" aria-labelledby="sec-about">
-            <h2 id="sec-about">About this Property</h2>
-            <p class="detail-body-copy">${esc(pg.description)}</p>
+            <h2 id="sec-about">About, Source &amp; Verification</h2>
+            <p class="detail-body-copy">${esc(pg.description || "Detailed property description has not been disclosed by the source or owner yet.")}</p>
+            ${(pg.near_ait || (pg.distance_from_ait_km != null && pg.distance_from_ait_km <= 5.5)) ? `
+              <div class="ait-dist-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+                  <strong style="font-size:0.9rem;color:var(--brand);">${icon("compass")} Distance from Acharya Institute of Technology (Soladevanahalli)</strong>
+                  <a href="#/acharya-institute" data-nav="/acharya-institute" class="text-xs" style="font-weight:600;">View AIT Collection →</a>
+                </div>
+                <div class="ait-dist-grid">
+                  <div class="ait-dist-metric">
+                    <div class="label">Walking Route</div>
+                    <strong class="tabular">${pg.ait_walking_distance_km != null ? `${pg.ait_walking_distance_km} km` : "Not disclosed"}</strong>
+                    <div class="text-xs muted">${pg.ait_walking_duration_min != null ? `~${pg.ait_walking_duration_min} min walk` : "Route unavailable"}</div>
+                  </div>
+                  <div class="ait-dist-metric">
+                    <div class="label">Driving Route</div>
+                    <strong class="tabular">${pg.ait_driving_distance_km != null ? `${pg.ait_driving_distance_km} km` : "Not disclosed"}</strong>
+                    <div class="text-xs muted">${pg.ait_driving_duration_min != null ? `~${pg.ait_driving_duration_min} min drive` : "Route unavailable"}</div>
+                  </div>
+                  <div class="ait-dist-metric">
+                    <div class="label">Straight-Line</div>
+                    <strong class="tabular">${pg.distance_from_ait_km != null ? `${pg.distance_from_ait_km} km` : "Not disclosed"}</strong>
+                    <div class="text-xs muted">Haversine from AIT pin</div>
+                  </div>
+                </div>
+                ${pg.ait_route_source ? `<div class="text-xs muted" style="margin-top:0.45rem;">Route source: ${esc(pg.ait_route_source)}${pg.ait_route_checked_at ? ` · Checked ${fmtDate(pg.ait_route_checked_at)}` : ""}</div>` : ""}
+              </div>
+            ` : ""}
             <div class="callout callout-info" style="margin-top:1rem;">
               ${icon("shield")}
               <div class="text-xs">
-                <strong>Verification Status — ${esc(pg.verification_status.replace("_", " ").toUpperCase())}:</strong>
+                <strong>Verification Status — ${esc(pg.verification_status.replace(/_/g, " ").toUpperCase())}:</strong>
                 ${esc(pg.verification_notes || "No verification notes recorded.")}
-                ${pg.verified_at ? `<div>Verified timestamp: ${fmtDate(pg.verified_at)}</div>` : ""}
+                ${pg.verified_at ? `<div>Physically verified timestamp: ${fmtDate(pg.verified_at)}</div>` : ""}
               </div>
             </div>
+            <div class="source-meta-grid">
+              <div class="source-meta-item">
+                <div class="label">Source</div>
+                <strong>${esc(pg.source_name || "Not disclosed")}</strong>
+                ${pg.source_url ? `<div><a href="${esc(pg.source_url)}" target="_blank" rel="noopener noreferrer" class="text-xs">Open original record ↗</a></div>` : ""}
+              </div>
+              <div class="source-meta-item">
+                <div class="label">Source Last Checked</div>
+                <strong>${fmtDate(pg.source_last_checked_at || pg.last_updated_at)}</strong>
+              </div>
+              <div class="source-meta-item">
+                <div class="label">Owner Confirmation</div>
+                <strong>${esc(ownerConfirmationLabel(pg.owner_confirmation_status))}</strong>
+              </div>
+              <div class="source-meta-item">
+                <div class="label">Bengaluru Geo Validation</div>
+                <strong>${pg.geo_validated ? "Validated" : "Pending"}</strong>
+                <div class="text-xs muted tabular">${Number(pg.lat).toFixed(5)}, ${Number(pg.lng).toFixed(5)}</div>
+              </div>
+            </div>
+            ${pg.license_attribution ? `<p class="text-xs muted" style="margin:0.7rem 0 0;"><strong>Attribution:</strong> ${esc(pg.license_attribution)}</p>` : ""}
+            ${fieldSources.length ? `
+              <details style="margin-top:0.85rem;">
+                <summary class="text-xs" style="cursor:pointer;font-weight:600;color:var(--brand);">View field-level source provenance (${fieldSources.length} fields)</summary>
+                <div style="overflow-x:auto;margin-top:0.5rem;">
+                  <table class="data-table">
+                    <thead><tr><th>Field</th><th>Source</th><th>Basis</th><th>Checked</th></tr></thead>
+                    <tbody>
+                      ${fieldSources.map((fs) => `
+                        <tr>
+                          <td><code>${esc(fs.field_name)}</code></td>
+                          <td>${fs.source_url ? `<a href="${esc(fs.source_url)}" target="_blank" rel="noopener noreferrer">${esc(fs.source_name)}</a>` : esc(fs.source_name)}</td>
+                          <td class="text-xs">${esc(fs.confidence.replace(/_/g, " "))}</td>
+                          <td class="text-xs">${fmtDate(fs.fetched_at)}</td>
+                        </tr>
+                      `).join("")}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            ` : ""}
           </section>
 
           <!-- Rooms -->
@@ -679,6 +859,7 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
               <h2 id="sec-rooms" style="margin:0;">Room Types &amp; Base Monthly Rent</h2>
               <span class="text-xs muted">${(pg.rooms || []).length} option${(pg.rooms || []).length === 1 ? "" : "s"} listed</span>
             </div>
+            ${(pg.rooms || []).length ? `
             <p class="text-xs muted" style="margin:0.25rem 0 0.85rem;">
               The highlighted room is used to calculate the estimated monthly total shown in the cost breakdown.
             </p>
@@ -697,8 +878,8 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
                 <tbody>
                   ${(pg.rooms || []).map((r) => {
                     const isBase = baseRoomId != null ? Number(r.id) === Number(baseRoomId) : false;
-                    const acText = r.ac_type === "ac" ? "AC" : (r.ac_type === "both" ? "AC / Non-AC" : "Non-AC");
-                    const bathText = r.bathroom_type === "attached" ? "Attached" : (r.bathroom_type === "common" ? "Common" : "Attached / Common");
+                    const acText = r.ac_type === "ac" ? "AC" : (r.ac_type === "both" ? "AC / Non-AC" : (r.ac_type === "non_ac" ? "Non-AC" : "Not disclosed"));
+                    const bathText = r.bathroom_type === "attached" ? "Attached" : (r.bathroom_type === "common" ? "Common" : (r.bathroom_type === "both" ? "Attached / Common" : "Not disclosed"));
                     const availText = r.available_beds != null
                       ? `${r.available_beds} bed${Number(r.available_beds) === 1 ? "" : "s"}${r.availability_status ? ` · ${r.availability_status}` : ""}`
                       : (r.availability_status && r.availability_status !== "not_disclosed" ? r.availability_status : "Not disclosed");
@@ -713,7 +894,7 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
                         <td data-label="Occupancy / Sharing">${esc(sharingLabel(r.sharing_count))}</td>
                         <td data-label="AC">${esc(acText)}</td>
                         <td data-label="Bathroom">${esc(bathText)}</td>
-                        <td data-label="Base Rent" class="tabular"><strong>${fmtINR(r.monthly_rent)}/mo</strong></td>
+                        <td data-label="Base Rent" class="tabular"><strong>${r.monthly_rent != null ? `${fmtINR(r.monthly_rent)}/mo` : "Not disclosed"}</strong></td>
                         <td data-label="Availability" class="text-xs muted">${esc(availText)}</td>
                       </tr>
                     `;
@@ -721,6 +902,12 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
                 </tbody>
               </table>
             </div>
+            ` : `
+            <div class="callout callout-warn" style="margin-top:0.75rem;">
+              ${icon("alert")}
+              <span class="text-sm">Room types, sharing options, monthly rents, and live availability are <strong>Not disclosed</strong> by the current source. Confirm directly with the property before visiting.</span>
+            </div>
+            `}
             <p class="text-xs muted" style="margin:0.85rem 0 0;"><strong>Furnishing:</strong> ${esc(pg.furnishing || "Not disclosed")}</p>
           </section>
 
@@ -1016,8 +1203,16 @@ export async function renderCompareView(root, ctx) {
         })),
       }] : []),
       {
-        label: "Verification Status",
+        label: "Listing Status",
         vals: items.map((p) => ({ html: verificationBadge(p.verification_status, p.is_demo) })),
+      },
+      {
+        label: "Owner Confirmation",
+        vals: items.map((p) => ({ txt: ownerConfirmationLabel(p.owner_confirmation_status) })),
+      },
+      {
+        label: "Data Source",
+        vals: items.map((p) => ({ txt: p.source_name || "Not disclosed" })),
       },
       {
         label: "Ratings",
@@ -1314,11 +1509,12 @@ export async function renderOwnerView(root, ctx) {
                     <option value="boys" ${editing?.gender_category === "boys" ? "selected" : ""}>Boys PG</option>
                     <option value="girls" ${editing?.gender_category === "girls" ? "selected" : ""}>Girls PG</option>
                     <option value="unisex" ${(!editing || editing?.gender_category === "unisex") ? "selected" : ""}>Unisex / Co-Living</option>
+                    <option value="not_disclosed" ${editing?.gender_category === "not_disclosed" ? "selected" : ""}>Not disclosed</option>
                   </select>
                 </div>
               </div>
               <div class="form-row">
-                <div class="field"><label>City *</label><input id="op-city" class="input" required value="${esc(editing?.city || "Bengaluru")}" /></div>
+                <div class="field"><label>City (Bengaluru Only) *</label><input id="op-city" class="input" required value="Bengaluru" readonly /></div>
                 <div class="field"><label>Locality *</label>
                   <input id="op-locality" list="loc-datalist" class="input" required value="${esc(editing?.locality || "")}" placeholder="e.g. Koramangala" />
                   <datalist id="loc-datalist">${localities.map((l) => `<option value="${esc(l.name)}">`).join("")}</datalist>
@@ -1534,7 +1730,7 @@ export async function renderAdminView(root, ctx) {
   let activeTab = "listings";
 
   async function draw() {
-    const [ov, pgsRes, revRes, repRes, usrRes, amRes, logRes] = await Promise.all([
+    const [ov, pgsRes, revRes, repRes, usrRes, amRes, logRes, ingRes, ctRes, vrRes] = await Promise.all([
       api.get("/api/admin/overview"),
       api.get("/api/admin/pgs"),
       api.get("/api/admin/reviews"),
@@ -1542,6 +1738,9 @@ export async function renderAdminView(root, ctx) {
       api.get("/api/admin/users"),
       api.get("/api/admin/amenities"),
       api.get("/api/admin/audit-logs"),
+      api.get("/api/admin/ingestion-runs"),
+      api.get("/api/admin/contacts"),
+      api.get("/api/admin/verification-records"),
     ]);
     const st = ov.stats;
 
@@ -1549,24 +1748,105 @@ export async function renderAdminView(root, ctx) {
     if (activeTab === "listings") {
       bodyHtml = `
         <div class="detail-section" style="overflow-x:auto;">
+          ${st.demo_listings > 0 ? `<div class="callout callout-warn" style="margin-bottom:0.85rem;display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;"><span><strong>${st.demo_listings} demo listing(s)</strong> currently exist in the database.</span><button type="button" class="btn btn-danger btn-sm" id="btn-purge-demo">Purge All Demo Data</button></div>` : ""}
+          <form id="adm-merge-form" style="display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center;margin-bottom:0.9rem;padding:0.65rem;border:1px solid var(--border);border-radius:10px;background:var(--surface-alt);">
+            <strong class="text-xs">Merge Duplicate:</strong>
+            <input id="merge-src" type="number" class="input" style="max-width:130px;" placeholder="Duplicate ID" required />
+            <span class="text-xs muted">into</span>
+            <input id="merge-tgt" type="number" class="input" style="max-width:130px;" placeholder="Primary ID" required />
+            <button type="submit" class="btn btn-secondary btn-sm">Merge &amp; Deactivate Duplicate</button>
+          </form>
           <table class="data-table">
-            <thead><tr><th>PG Listing</th><th>Approval</th><th>Verification</th><th>Featured</th><th>Actions</th></tr></thead>
+            <thead><tr><th>PG Listing &amp; Source</th><th>Approval</th><th>Listing Status</th><th>Owner Conf.</th><th>Actions</th></tr></thead>
             <tbody>
               ${pgsRes.items.map((p) => `
                 <tr>
-                  <td><strong>${esc(p.name)}</strong><div class="text-xs muted">${esc(p.locality)} ${p.is_demo ? "· DEMO" : ""}</div></td>
+                  <td>
+                    <strong>#${p.id} ${esc(p.name)}</strong>
+                    <div class="text-xs muted">${esc(p.locality)} · ${esc(p.source_name || "Unknown source")} ${p.is_demo ? "· DEMO" : ""}</div>
+                    ${p.verification_notes ? `<div class="text-xs muted" style="max-width:340px;">${esc(p.verification_notes)}</div>` : ""}
+                    ${p.source_url ? `<a href="${esc(p.source_url)}" target="_blank" rel="noopener noreferrer" class="text-xs">Source URL ↗</a>` : ""}
+                  </td>
                   <td><span class="badge ${p.approval_status === "approved" ? "badge-success" : (p.approval_status === "pending" ? "badge-warning" : "badge-danger")}">${esc(p.approval_status)}</span></td>
                   <td>${verificationBadge(p.verification_status, p.is_demo)}</td>
-                  <td>${p.is_featured ? `<span class="badge badge-featured">${esc(p.featured_label || "Featured")}</span>` : `<span class="muted text-xs">—</span>`}</td>
-                  <td style="display:flex;flex-wrap:wrap;gap:0.35rem;">
+                  <td class="text-xs">${esc(ownerConfirmationLabel(p.owner_confirmation_status))}</td>
+                  <td style="display:flex;flex-wrap:wrap;gap:0.3rem;">
                     <button class="btn btn-soft btn-sm" data-adm-pg="${p.id}" data-act="approve">Approve</button>
-                    <button class="btn btn-primary btn-sm" data-adm-pg="${p.id}" data-act="verify">Verify</button>
+                    <button class="btn btn-secondary btn-sm" data-adm-pg="${p.id}" data-act="owner_confirm">Owner Confirmed</button>
+                    <button class="btn btn-primary btn-sm" data-adm-pg="${p.id}" data-act="verify">Physically Verify</button>
                     <button class="btn btn-secondary btn-sm" data-adm-pg="${p.id}" data-act="needs_update">Needs Update</button>
-                    <button class="btn btn-danger btn-sm" data-adm-pg="${p.id}" data-act="suspend">Suspend</button>
-                    <button class="btn btn-ghost btn-sm" data-adm-pg="${p.id}" data-act="toggle_feat">${p.is_featured ? "Unfeature" : "Feature"}</button>
+                    <button class="btn btn-danger btn-sm" data-adm-pg="${p.id}" data-act="reject">Reject</button>
+                    <button class="btn btn-ghost btn-sm" data-adm-pg="${p.id}" data-act="deactivate">Deactivate</button>
                   </td>
                 </tr>
               `).join("")}
+            </tbody>
+          </table>
+        </div>`;
+    } else if (activeTab === "contacts") {
+      bodyHtml = `
+        <div class="detail-section" style="overflow-x:auto;">
+          <h3 style="margin:0 0 0.35rem;">Public Business Contacts Verification Queue</h3>
+          <p class="text-xs muted" style="margin:0 0 0.85rem;">Unconfirmed research-lead numbers remain <strong>unpublished</strong>. Only contacts marked <strong>confirmed</strong> appear with Call/WhatsApp buttons on public cards.</p>
+          <table class="data-table">
+            <thead><tr><th>Property</th><th>Type</th><th>Value</th><th>Source / Note</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody>
+              ${ctRes.items.length ? ctRes.items.map((ct) => `
+                <tr>
+                  <td><strong>#${ct.pg_id} ${esc(ct.pg_name)}</strong><div class="text-xs muted">${esc(ct.pg_locality)} (${esc(ct.pg_approval)})</div></td>
+                  <td><span class="badge badge-neutral">${esc(ct.contact_type)}</span></td>
+                  <td class="tabular"><strong>${esc(ct.value)}</strong></td>
+                  <td class="text-xs muted">${esc(ct.label || "")} ${ct.source_name ? `· ${esc(ct.source_name)}` : ""}</td>
+                  <td><span class="badge ${ct.confirmation_status === "confirmed" ? "badge-success" : (ct.confirmation_status === "rejected" ? "badge-danger" : "badge-warning")}">${esc(ct.confirmation_status)}</span></td>
+                  <td style="display:flex;gap:0.35rem;">
+                    <button class="btn btn-soft btn-sm" data-adm-ct="${ct.id}" data-st="confirmed">Confirm</button>
+                    <button class="btn btn-danger btn-sm" data-adm-ct="${ct.id}" data-st="rejected">Reject</button>
+                  </td>
+                </tr>
+              `).join("") : `<tr><td colspan="6" class="muted">No contact records queued.</td></tr>`}
+            </tbody>
+          </table>
+        </div>`;
+    } else if (activeTab === "verification") {
+      bodyHtml = `
+        <div class="detail-section" style="overflow-x:auto;">
+          <h3 style="margin:0 0 0.35rem;">Verification Status Audit Trail</h3>
+          <table class="data-table">
+            <thead><tr><th>When</th><th>PG</th><th>Status</th><th>Method</th><th>Notes</th></tr></thead>
+            <tbody>
+              ${vrRes.items.length ? vrRes.items.map((vr) => `
+                <tr>
+                  <td class="text-xs">${fmtDate(vr.created_at)}</td>
+                  <td><strong>#${vr.pg_id} ${esc(vr.pg_name)}</strong></td>
+                  <td>${verificationBadge(vr.verification_status)}</td>
+                  <td class="text-xs">${esc(vr.method || "—")}</td>
+                  <td class="text-xs muted">${esc(vr.admin_notes || "")}</td>
+                </tr>
+              `).join("") : `<tr><td colspan="5" class="muted">No verification records yet.</td></tr>`}
+            </tbody>
+          </table>
+        </div>`;
+    } else if (activeTab === "ingestion") {
+      bodyHtml = `
+        <div class="detail-section" style="overflow-x:auto;">
+          <h3 style="margin:0 0 0.4rem;">Permitted Data Source Ingestion Runs</h3>
+          <p class="text-xs muted" style="margin:0 0 0.85rem;">Audit log of every OpenStreetMap (ODbL) or authorized feed import. Run <code>python backend/ingest.py --source osm</code> to refresh.</p>
+          <table class="data-table">
+            <thead><tr><th>Run</th><th>Source</th><th>Status</th><th>Fetched</th><th>Imported</th><th>Updated</th><th>Duplicates</th><th>Non-BLR Rejected</th><th>When</th></tr></thead>
+            <tbody>
+              ${ingRes.items.length ? ingRes.items.map((r) => `
+                <tr>
+                  <td>#${r.id}</td>
+                  <td><strong>${esc(r.source_name)}</strong><div class="text-xs muted">${esc(r.notes || "")}</div></td>
+                  <td><span class="badge ${r.status === "completed" ? "badge-success" : "badge-warning"}">${esc(r.status)}</span></td>
+                  <td class="tabular">${r.fetched_count}</td>
+                  <td class="tabular">${r.imported_count}</td>
+                  <td class="tabular">${r.updated_count}</td>
+                  <td class="tabular">${r.skipped_duplicates}</td>
+                  <td class="tabular">${r.rejected_non_bengaluru}</td>
+                  <td class="text-xs">${fmtDate(r.started_at)}</td>
+                </tr>
+              `).join("") : `<tr><td colspan="9" class="muted">No ingestion runs recorded yet.</td></tr>`}
             </tbody>
           </table>
         </div>`;
@@ -1665,14 +1945,14 @@ export async function renderAdminView(root, ctx) {
         </div>
 
         <div class="stat-grid">
-          <div class="stat-card"><div class="stat-num">${st.total_users}</div><div class="stat-label">Total Users (${st.total_owners} owners)</div></div>
-          <div class="stat-card"><div class="stat-num">${st.total_pgs}</div><div class="stat-label">Total Listings (${st.demo_listings} demo)</div></div>
-          <div class="stat-card"><div class="stat-num" style="color:var(--warn);">${st.pending_approvals}</div><div class="stat-label">Pending Listing Approvals</div></div>
-          <div class="stat-card"><div class="stat-num" style="color:var(--ok);">${st.verified_listings}</div><div class="stat-label">Verified Active · ${st.reported_open} open reports</div></div>
+          <div class="stat-card"><div class="stat-num">${st.real_listings ?? st.total_pgs}</div><div class="stat-label">Real Bengaluru (${st.demo_listings} demo)</div></div>
+          <div class="stat-card"><div class="stat-num">${st.source_listed ?? 0}</div><div class="stat-label">Source Listed</div></div>
+          <div class="stat-card"><div class="stat-num" style="color:var(--warn);">${st.pending_approvals}</div><div class="stat-label">Pending Approvals</div></div>
+          <div class="stat-card"><div class="stat-num" style="color:var(--ok);">${st.physically_verified ?? 0}</div><div class="stat-label">Physically Verified · ${st.owner_confirmed ?? 0} Owner Conf.</div></div>
         </div>
 
         <div class="dash-tabs">
-          ${[["listings", "Listings & Verification"], ["reviews", `Reviews (${st.pending_reviews} pending)`], ["reports", `Reports (${st.reported_open} open)`], ["users", "Users & Owners"], ["amenities", "Amenities"], ["logs", "Audit Logs"]].map(([k, lbl]) => `
+          ${[["listings", "Listings & Verification"], ["contacts", `Contacts (${st.unconfirmed_contacts || 0} unconf.)`], ["verification", "Verification Trail"], ["ingestion", `Data Sources (${st.ingestion_runs_count || 0})`], ["reviews", `Reviews (${st.pending_reviews} pending)`], ["reports", `Reports (${st.reported_open} open)`], ["users", "Users & Owners"], ["amenities", "Amenities"], ["logs", "Audit Logs"]].map(([k, lbl]) => `
             <button type="button" class="chip ${activeTab === k ? "active" : ""}" data-adm-tab="${k}">${lbl}</button>
           `).join("")}
         </div>
@@ -1683,6 +1963,34 @@ export async function renderAdminView(root, ctx) {
 
     root.querySelectorAll("[data-adm-tab]").forEach((b) => b.addEventListener("click", () => { activeTab = b.dataset.admTab; draw(); }));
 
+    root.querySelector("#btn-purge-demo")?.addEventListener("click", async () => {
+      try {
+        const res = await api.post("/api/admin/purge-demo", {});
+        showToast(`Purged ${res.pgs_removed} demo PG(s).`, "success");
+        draw();
+      } catch (err) { showToast(err.message, "error"); }
+    });
+
+    root.querySelector("#adm-merge-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api.post("/api/admin/pgs/merge", {
+          source_pg_id: Number(root.querySelector("#merge-src").value),
+          target_pg_id: Number(root.querySelector("#merge-tgt").value),
+        });
+        showToast(res.message, "success");
+        draw();
+      } catch (err) { showToast(err.message, "error"); }
+    });
+
+    root.querySelectorAll("[data-adm-ct]").forEach((b) => b.addEventListener("click", async () => {
+      try {
+        await api.patch(`/api/admin/contacts/${b.dataset.admCt}`, { confirmation_status: b.dataset.st });
+        showToast(`Contact marked ${b.dataset.st}.`, "success");
+        draw();
+      } catch (err) { showToast(err.message, "error"); }
+    }));
+
     root.querySelectorAll("[data-adm-pg]").forEach((b) => {
       b.addEventListener("click", async () => {
         const pid = Number(b.dataset.admPg);
@@ -1690,8 +1998,11 @@ export async function renderAdminView(root, ctx) {
         const p = pgsRes.items.find((x) => x.id === pid);
         const body = {};
         if (act === "approve") body.approval_status = "approved";
-        if (act === "verify") { body.approval_status = "approved"; body.verification_status = "verified"; body.verification_notes = "Verified by admin moderator."; }
+        if (act === "owner_confirm") { body.approval_status = "approved"; body.verification_status = "owner_confirmed"; body.owner_confirmation_status = "owner_confirmed"; body.verification_notes = "Details confirmed by property owner and approved by admin."; }
+        if (act === "verify") { body.approval_status = "approved"; body.verification_status = "physically_verified"; body.verification_notes = "Physically verified by Namma Stay admin moderator."; }
         if (act === "needs_update") { body.verification_status = "needs_update"; body.verification_notes = "Admin flagged listing for updated pricing/details."; }
+        if (act === "reject") { body.approval_status = "rejected"; body.verification_status = "rejected"; body.verification_notes = "Rejected by admin moderator."; }
+        if (act === "deactivate") body.approval_status = "deactivated";
         if (act === "suspend") body.approval_status = "suspended";
         if (act === "toggle_feat") { body.is_featured = !p.is_featured; body.featured_label = !p.is_featured ? "Sponsored / Featured" : ""; }
         try {
@@ -1766,4 +2077,220 @@ export function renderLegalView(root, type) {
       </article>
     </div>
   `;
+}
+
+// ==================== 11. PRIORITY COLLECTION: PGs NEAR ACHARYA INSTITUTE OF TECHNOLOGY ====================
+export async function renderAitView(root, ctx) {
+  root.innerHTML = `<div class="container" style="padding:3rem 0;"><div class="skeleton" style="height:280px;"></div></div>`;
+
+  let radius = "5";
+  let gender = "";
+  let verStatus = "";
+  let maxBudget = "";
+  let sharing = "";
+  let foodInc = "";
+  let amenity = "";
+  let sortBy = "distance_ait";
+  let selectedId = null;
+  let mapCtrl = null;
+
+  async function draw() {
+    const qs = new URLSearchParams();
+    if (radius) qs.set("max_ait_km", radius);
+    if (gender) qs.set("gender", gender);
+    if (verStatus) qs.set("verification_status", verStatus);
+    if (maxBudget) qs.set("max_rent", maxBudget);
+    if (sharing) qs.set("sharing", sharing);
+    if (foodInc) qs.set("food_included", foodInc);
+    if (amenity) qs.set("amenities", amenity);
+    if (sortBy) qs.set("sort", sortBy);
+
+    let data;
+    try {
+      data = await api.get(`/api/collections/acharya-institute?${qs.toString()}`);
+    } catch (err) {
+      root.innerHTML = `<div class="container" style="padding:3rem 0;">${renderEmptyState("Unable to load AIT collection", err.message)}</div>`;
+      return;
+    }
+
+    const col = data.collection;
+    const campus = col.campus;
+    const st = data.stats;
+    const items = data.items || [];
+    if (!selectedId && items.length) selectedId = items[0].id;
+
+    root.innerHTML = `
+      <section class="ait-hero">
+        <div class="container">
+          <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:1.2rem;flex-wrap:wrap;">
+            <div>
+              <span class="badge" style="background:rgba(255,255,255,0.18);color:#fff;">${icon("compass")} PGs Near Acharya Institute of Technology</span>
+              <h1>Find the right PG near your campus.</h1>
+              <p>Discover, explore and compare PG accommodations around Acharya Institute of Technology, Soladevanahalli, Bengaluru.</p>
+              <div class="text-xs" style="color:#d6ebe6;margin-top:0.4rem;">${esc(campus.address)}</div>
+              <div class="ait-disambig">${icon("shield")} <span>${esc(col.disambiguation_note)}</span></div>
+            </div>
+            <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+              <a href="${esc(campus.osm_url)}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">${icon("globe")} Verified Campus Pin</a>
+              <button type="button" class="btn btn-soft btn-sm" id="btn-ait-open-explore">${icon("filter")} Full Filter View</button>
+            </div>
+          </div>
+          <div class="ait-subarea-chips" style="margin-bottom:0;">
+            ${(col.subareas || []).map((sa) => `<span class="badge" style="background:rgba(255,255,255,0.14);color:#eef8f5;">${esc(sa)}</span>`).join("")}
+          </div>
+        </div>
+      </section>
+
+      <div class="container" style="padding:1.5rem 0 4rem;">
+        <div class="stat-grid">
+          <div class="stat-card"><div class="stat-num">${st.total_within_5km}</div><div class="stat-label">Real PGs within 5 km</div></div>
+          <div class="stat-card"><div class="stat-num" style="color:var(--ok);">${st.within_1km}</div><div class="stat-label">Within 1 km of Campus</div></div>
+          <div class="stat-card"><div class="stat-num">${st.boys} / ${st.girls} / ${st.unisex}</div><div class="stat-label">Boys / Girls / Unisex (${st.not_disclosed} unspec.)</div></div>
+          <div class="stat-card"><div class="stat-num" style="color:var(--brand);">${st.with_route_data}</div><div class="stat-label">With Walking &amp; Driving Routes</div></div>
+        </div>
+
+        <div class="ait-filter-bar">
+          <label class="text-xs muted" style="font-weight:700;">Filter AIT PGs:</label>
+          <select id="ait-f-radius" class="select" style="width:auto;">
+            <option value="1" ${radius === "1" ? "selected" : ""}>Within 1 km</option>
+            <option value="2" ${radius === "2" ? "selected" : ""}>Within 2 km</option>
+            <option value="3" ${radius === "3" ? "selected" : ""}>Within 3 km</option>
+            <option value="5" ${radius === "5" ? "selected" : ""}>Within 5 km (All)</option>
+          </select>
+          <select id="ait-f-gender" class="select" style="width:auto;">
+            <option value="">All Categories</option>
+            <option value="boys" ${gender === "boys" ? "selected" : ""}>Boys PG</option>
+            <option value="girls" ${gender === "girls" ? "selected" : ""}>Girls PG</option>
+            <option value="unisex" ${gender === "unisex" ? "selected" : ""}>Unisex / Co-Living</option>
+            <option value="not_disclosed" ${gender === "not_disclosed" ? "selected" : ""}>Not disclosed</option>
+          </select>
+          <select id="ait-f-budget" class="select" style="width:auto;">
+            <option value="" ${!maxBudget ? "selected" : ""}>Any Budget</option>
+            <option value="6000" ${maxBudget === "6000" ? "selected" : ""}>Up to ₹6,000</option>
+            <option value="8000" ${maxBudget === "8000" ? "selected" : ""}>Up to ₹8,000</option>
+            <option value="10000" ${maxBudget === "10000" ? "selected" : ""}>Up to ₹10,000</option>
+            <option value="15000" ${maxBudget === "15000" ? "selected" : ""}>Up to ₹15,000</option>
+          </select>
+          <select id="ait-f-sharing" class="select" style="width:auto;">
+            <option value="" ${!sharing ? "selected" : ""}>Any Sharing</option>
+            <option value="1" ${sharing === "1" ? "selected" : ""}>Single</option>
+            <option value="2" ${sharing === "2" ? "selected" : ""}>Double</option>
+            <option value="3" ${sharing === "3" ? "selected" : ""}>Triple</option>
+            <option value="4" ${sharing === "4" ? "selected" : ""}>Four</option>
+          </select>
+          <select id="ait-f-food" class="select" style="width:auto;">
+            <option value="" ${!foodInc ? "selected" : ""}>Any Food Plan</option>
+            <option value="1" ${foodInc === "1" ? "selected" : ""}>Food Included</option>
+            <option value="0" ${foodInc === "0" ? "selected" : ""}>Food Separate</option>
+          </select>
+          <select id="ait-f-amenity" class="select" style="width:auto;">
+            <option value="" ${!amenity ? "selected" : ""}>Any Amenity</option>
+            ${(ctx.meta.amenities || []).map((a) => `<option value="${esc(a.slug)}" ${amenity === a.slug ? "selected" : ""}>${esc(a.label)}</option>`).join("")}
+          </select>
+          <select id="ait-f-status" class="select" style="width:auto;">
+            <option value="">Any Listing Status</option>
+            <option value="physically_verified" ${verStatus === "physically_verified" ? "selected" : ""}>Physically Verified</option>
+            <option value="owner_confirmed" ${verStatus === "owner_confirmed" ? "selected" : ""}>Owner Confirmed</option>
+            <option value="source_listed" ${verStatus === "source_listed" ? "selected" : ""}>Source Listed</option>
+            <option value="needs_update" ${verStatus === "needs_update" ? "selected" : ""}>Needs Update</option>
+          </select>
+          <select id="ait-f-sort" class="select" style="width:auto;">
+            <option value="distance_ait" ${sortBy === "distance_ait" ? "selected" : ""}>Nearest walking / driving</option>
+            <option value="distance_ait_straight" ${sortBy === "distance_ait_straight" ? "selected" : ""}>Nearest straight-line</option>
+            <option value="lowest_cost" ${sortBy === "lowest_cost" ? "selected" : ""}>Lowest monthly rent</option>
+            <option value="recently_updated" ${sortBy === "recently_updated" ? "selected" : ""}>Recently updated</option>
+          </select>
+          <strong class="text-sm" style="margin-left:auto;">${items.length} listing${items.length === 1 ? "" : "s"} shown</strong>
+        </div>
+
+        <div class="map-page-grid" style="margin-bottom:2rem;">
+          <div class="map-list-pane" id="ait-pg-list">
+            ${items.length ? items.map((pg) => `
+              <div class="map-pg-item ${Number(pg.id) === Number(selectedId) ? "active" : ""}" data-ait-list-pg="${pg.id}">
+                <div style="display:flex;justify-content:space-between;gap:0.4rem;align-items:flex-start;">
+                  <strong style="font-size:0.9rem;">${esc(pg.name)}</strong>
+                  ${pg.ait_walking_distance_km != null
+                    ? `<span class="badge badge-success">${pg.ait_walking_distance_km} km walk</span>`
+                    : (pg.distance_from_ait_km != null ? `<span class="badge badge-warning">~${pg.distance_from_ait_km} km</span>` : "")}
+                </div>
+                <div class="text-xs muted">${esc(pg.locality)} · ${esc(genderLabel(pg.gender_category))}</div>
+                <div class="text-xs muted" style="margin-top:0.25rem;">
+                  ${pg.ait_driving_distance_km != null ? `Drive: ${pg.ait_driving_distance_km} km (~${pg.ait_driving_duration_min || "?"}m) · ` : ""}
+                  Rent: ${pg.pricing?.min_rent != null ? `${fmtINR(pg.pricing.min_rent)}/mo` : "Not disclosed"}
+                </div>
+              </div>
+            `).join("") : `<div class="muted text-sm" style="padding:1rem;">No listings match these filters.</div>`}
+          </div>
+          <div id="ait-map-wrap"></div>
+        </div>
+
+        <div class="section-head" style="margin-bottom:1rem;">
+          <div>
+            <h2>Nearby Properties (${items.length})</h2>
+            <p class="text-xs muted" style="margin:0;">${esc(col.attribution)}</p>
+          </div>
+          <button type="button" class="btn btn-soft btn-sm" data-nav="/owner">${icon("building")} Own a PG near AIT? List it free</button>
+        </div>
+
+        ${items.length
+          ? `<div class="pg-grid">${items.map((pg) => pgCard(pg, { isCompared: ctx.compareIds.includes(pg.id), compareFull: ctx.compareIds.length >= 4, compareCount: ctx.compareIds.length, showAitDistance: true })).join("")}</div>`
+          : renderEmptyState(
+              "No PGs match these AIT filters",
+              "Try widening the radius or clearing the category/status filter. We never invent listings to fill empty results.",
+              `<button type="button" class="btn btn-primary btn-sm" id="btn-ait-reset">Show All Within 5 km</button>`
+            )}
+      </div>
+    `;
+
+    const aitLm = {
+      id: -1,
+      name: campus.full_name,
+      type: "college",
+      locality: "Soladevanahalli",
+      lat: campus.lat,
+      lng: campus.lng,
+    };
+
+    mapCtrl = renderInteractiveMap(root.querySelector("#ait-map-wrap"), {
+      pgs: items,
+      landmarks: [aitLm],
+      localities: ctx.meta.localities || [],
+      selectedPgId: selectedId,
+      activeLandmarkId: -1,
+      focusCenter: { lat: campus.lat, lng: campus.lng, padLat: 0.022, padLng: 0.026 },
+      radiusKmRings: [1, 5],
+      height: "480px",
+      onSelectPg: (pid) => {
+        selectedId = pid;
+        root.querySelectorAll("[data-ait-list-pg]").forEach((el) => el.classList.toggle("active", Number(el.dataset.aitListPg) === pid));
+      },
+      onOpenPg: (pid) => {
+        const found = items.find((p) => p.id === pid);
+        if (found) ctx.navigate(`/pg/${found.slug}`);
+      },
+    });
+
+    root.querySelectorAll("[data-ait-list-pg]").forEach((el) => {
+      el.addEventListener("click", () => {
+        selectedId = Number(el.dataset.aitListPg);
+        root.querySelectorAll("[data-ait-list-pg]").forEach((c) => c.classList.toggle("active", Number(c.dataset.aitListPg) === selectedId));
+        if (mapCtrl) mapCtrl.selectPg(selectedId);
+      });
+    });
+
+    root.querySelector("#ait-f-radius").addEventListener("change", (e) => { radius = e.target.value; draw(); });
+    root.querySelector("#ait-f-gender").addEventListener("change", (e) => { gender = e.target.value; draw(); });
+    root.querySelector("#ait-f-budget").addEventListener("change", (e) => { maxBudget = e.target.value; draw(); });
+    root.querySelector("#ait-f-sharing").addEventListener("change", (e) => { sharing = e.target.value; draw(); });
+    root.querySelector("#ait-f-food").addEventListener("change", (e) => { foodInc = e.target.value; draw(); });
+    root.querySelector("#ait-f-amenity").addEventListener("change", (e) => { amenity = e.target.value; draw(); });
+    root.querySelector("#ait-f-status").addEventListener("change", (e) => { verStatus = e.target.value; draw(); });
+    root.querySelector("#ait-f-sort").addEventListener("change", (e) => { sortBy = e.target.value; draw(); });
+    root.querySelector("#btn-ait-reset")?.addEventListener("click", () => { radius = "5"; gender = ""; verStatus = ""; maxBudget = ""; sharing = ""; foodInc = ""; amenity = ""; sortBy = "distance_ait"; draw(); });
+    root.querySelector("#btn-ait-open-explore")?.addEventListener("click", () => {
+      ctx.applySearch({ near_ait: "1", max_ait_km: radius, gender, verification_status: verStatus, sort: sortBy });
+    });
+  }
+
+  await draw();
 }

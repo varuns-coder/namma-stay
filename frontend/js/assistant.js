@@ -17,8 +17,8 @@ export function initAssistant({ getContext, onOpenPg, onApplyFilters, onOpenComp
     },
   ];
   let quickReplies = [
-    "Girls PG with food",
-    "Boys PG under ₹10,000",
+    "PGs near Acharya Institute of Technology",
+    "Girls PG near AIT Soladevanahalli",
     "PGs near Manyata Tech Park",
     "How Namma Stay works",
   ];
@@ -33,7 +33,7 @@ export function initAssistant({ getContext, onOpenPg, onApplyFilters, onOpenComp
     const ctx = getContext ? getContext() : {};
     const contextHint = ctx.pgName
       ? `Context: ${ctx.pgName}`
-      : (ctx.compareIds?.length ? `${ctx.compareIds.length} PG(s) in Compare` : "Grounded on live SQLite DB");
+      : (ctx.compareIds?.length ? `${ctx.compareIds.length} PG(s) in Compare` : "Grounded on live Bengaluru DB");
 
     root.innerHTML = `
       ${isOpen ? `

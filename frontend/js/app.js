@@ -5,6 +5,7 @@ import { compareBtnLabel, openAuthModal, showToast } from "./components.js";
 import { brandLogo, icon } from "./icons.js";
 import {
   renderAdminView,
+  renderAitView,
   renderAuthView,
   renderCompareView,
   renderExploreView,
@@ -77,6 +78,7 @@ function renderHeader() {
       <nav class="nav-links" aria-label="Primary navigation">
         <a href="#/" class="nav-link ${route === "/" ? "active" : ""}" data-nav="/">Home</a>
         <a href="#/explore" class="nav-link ${route.startsWith("/explore") ? "active" : ""}" data-nav="/explore">Explore PGs</a>
+        <a href="#/acharya-institute" class="nav-link ${route.startsWith("/acharya-institute") || route.startsWith("/ait") ? "active" : ""}" data-nav="/acharya-institute">Near AIT</a>
         <a href="#/map" class="nav-link ${route.startsWith("/map") ? "active" : ""}" data-nav="/map">${icon("map")} Map</a>
         <a href="#/compare" class="nav-link ${route.startsWith("/compare") ? "active" : ""}" data-nav="/compare">${icon("compare")} Compare ${cmpCount ? `<span class="nav-count">${cmpCount}</span>` : ""}</a>
         <a href="#/owner" class="nav-link ${route.startsWith("/owner") ? "active" : ""}" data-nav="/owner">For Owners</a>
@@ -95,6 +97,7 @@ function renderHeader() {
     <div class="mobile-drawer" id="mobile-drawer">
       <a href="#/" class="nav-link" data-nav="/">Home</a>
       <a href="#/explore" class="nav-link" data-nav="/explore">Explore PGs</a>
+      <a href="#/acharya-institute" class="nav-link" data-nav="/acharya-institute">PGs Near AIT</a>
       <a href="#/map" class="nav-link" data-nav="/map">Map Explorer</a>
       <a href="#/compare" class="nav-link" data-nav="/compare">Compare (${cmpCount})</a>
       <a href="#/owner" class="nav-link" data-nav="/owner">For PG Owners</a>
@@ -128,6 +131,7 @@ function renderFooter() {
           <h4>Discover</h4>
           <ul>
             <li><a href="#/explore" data-nav="/explore">Search &amp; Filter PGs</a></li>
+            <li><a href="#/acharya-institute" data-nav="/acharya-institute">PGs Near Acharya Institute (AIT)</a></li>
             <li><a href="#/map" data-nav="/map">Map Explorer</a></li>
             <li><a href="#/compare" data-nav="/compare">Side-by-Side Compare</a></li>
           </ul>
@@ -149,8 +153,8 @@ function renderFooter() {
         </div>
       </div>
       <div class="footer-bottom">
-        <span>&copy; 2026 Namma Stay — Local full-stack build.</span>
-        <span>Demo listings are clearly labeled illustrative data.</span>
+        <span>&copy; 2026 Namma Stay — Bengaluru PG Discovery &amp; Comparison.</span>
+        <span>${state.meta.has_demo_listings ? "Demo records are clearly labeled." : "Real Bengaluru locations include data from © OpenStreetMap contributors (ODbL). Missing fields are marked Not disclosed."}</span>
       </div>
     </div>
   `;
@@ -328,6 +332,8 @@ async function renderRoute() {
   const ctx = makeCtx();
   if (route === "/" || route === "") {
     await renderHomeView(main, ctx);
+  } else if (route.startsWith("/acharya-institute") || route.startsWith("/ait")) {
+    await renderAitView(main, ctx);
   } else if (route.startsWith("/explore")) {
     await renderExploreView(main, ctx);
   } else if (route.startsWith("/map")) {
@@ -388,6 +394,18 @@ async function boot() {
     const [meta, me] = await Promise.all([api.get("/api/meta"), api.get("/api/auth/me")]);
     state.meta = meta;
     state.user = me.user;
+    renderFooter();
+    const banner = document.getElementById("demo-banner");
+    const bannerText = document.getElementById("demo-banner-text");
+    if (banner && bannerText) {
+      if (meta.demo_mode || meta.has_demo_listings) {
+        bannerText.innerHTML = "<strong>Demo Preview Mode:</strong> Sample PG listings shown here are clearly labeled illustrative data for development — not real verified properties.";
+        banner.hidden = false;
+      } else {
+        bannerText.innerHTML = `<strong>Bengaluru-Only Real Data Mode:</strong> ${meta.real_listing_count || 0} genuine Bengaluru listings from permitted sources (incl. &copy; OpenStreetMap contributors, ODbL). Missing pricing, meals, or photos are shown honestly as <strong>Not disclosed</strong>.`;
+        banner.hidden = false;
+      }
+    }
   } catch (err) {
     showToast("Could not connect to API server.", "error");
   }

@@ -3,24 +3,37 @@ import { api, esc, fmtDate, fmtINR, relativeDays } from "./api.js";
 import { brandLogo, icon } from "./icons.js";
 
 const VER_BADGE_MAP = {
-  verified: { label: "Verified listing", cls: "badge-success", ic: "shield" },
-  owner_provided: { label: "Owner-provided details", cls: "badge-info", ic: "user" },
-  pending: { label: "Verification pending", cls: "badge-warning", ic: "clock" },
-  needs_update: { label: "Information needs updating", cls: "badge-danger", ic: "alert" },
+  physically_verified: { label: "Physically Verified", cls: "badge-success", ic: "shield" },
+  owner_confirmed: { label: "Owner Confirmed", cls: "badge-info", ic: "user" },
+  source_listed: { label: "Source Listed", cls: "badge-neutral", ic: "globe" },
+  pending_review: { label: "Pending Review", cls: "badge-warning", ic: "clock" },
+  needs_update: { label: "Needs Update", cls: "badge-danger", ic: "alert" },
+  rejected: { label: "Rejected", cls: "badge-danger", ic: "alert" },
 };
 
+const OWNER_CONF_MAP = {
+  owner_confirmed: "Owner Confirmed",
+  pending_confirmation: "Pending Confirmation",
+  unconfirmed: "Unconfirmed",
+};
+
+export function ownerConfirmationLabel(status) {
+  return OWNER_CONF_MAP[status] || "Unconfirmed";
+}
+
 export function verificationBadge(status, isDemo = false) {
-  const meta = VER_BADGE_MAP[status] || VER_BADGE_MAP.pending;
-  const title = isDemo && status === "verified"
-    ? "Demo preview badge — illustrates completed verification, not a real property check."
+  const meta = VER_BADGE_MAP[status] || VER_BADGE_MAP.pending_review;
+  const title = isDemo && status === "physically_verified"
+    ? "Demo preview badge — illustrates completed physical verification, not a real property check."
     : meta.label;
-  return `<span class="badge ${meta.cls}" title="${esc(title)}">${icon(meta.ic)}<span>${esc(meta.label)}${isDemo && status === "verified" ? " (Demo)" : ""}</span></span>`;
+  return `<span class="badge ${meta.cls}" title="${esc(title)}">${icon(meta.ic)}<span>${esc(meta.label)}${isDemo && status === "physically_verified" ? " (Demo)" : ""}</span></span>`;
 }
 
 export function genderLabel(cat) {
   if (cat === "boys") return "Boys PG";
   if (cat === "girls") return "Girls PG";
-  return "Unisex / Co-Living";
+  if (cat === "unisex") return "Unisex / Co-Living";
+  return "Gender not disclosed";
 }
 
 export function sharingLabel(count) {
@@ -69,19 +82,39 @@ export function foodSummary(pg) {
   return "Food not disclosed";
 }
 
-export function pgCard(pg, { isCompared = false, compareFull = false, compareCount = 0 } = {}) {
-  const img = (pg.images && pg.images[0]) || "/images/pg-building-exterior.jpg";
+export function formatAitDistanceChips(pg) {
+  const chips = [];
+  if (pg.ait_walking_distance_km != null) {
+    const dur = pg.ait_walking_duration_min != null ? ` · ~${pg.ait_walking_duration_min} min` : "";
+    chips.push(`<span class="badge badge-success" title="Actual walking route distance from AIT Soladevanahalli (OSRM/OpenStreetMap)">Walk ${pg.ait_walking_distance_km} km${esc(dur)}</span>`);
+  }
+  if (pg.ait_driving_distance_km != null) {
+    const dur = pg.ait_driving_duration_min != null ? ` · ~${pg.ait_driving_duration_min} min` : "";
+    chips.push(`<span class="badge badge-info" title="Actual driving route distance from AIT Soladevanahalli (OSRM/OpenStreetMap)">Drive ${pg.ait_driving_distance_km} km${esc(dur)}</span>`);
+  }
+  if (!chips.length && pg.distance_from_ait_km != null && pg.distance_from_ait_km <= 5.5) {
+    chips.push(`<span class="badge badge-warning" title="Straight-line distance from AIT Soladevanahalli">~${pg.distance_from_ait_km} km straight-line</span>`);
+  }
+  return chips.length ? `<div class="ait-dist-chips">${chips.join("")}</div>` : "";
+}
+
+export function pgCard(pg, { isCompared = false, compareFull = false, compareCount = 0, showAitDistance = false } = {}) {
+  const hasPhoto = Array.isArray(pg.images) && pg.images.length > 0;
+  const img = hasPhoto ? pg.images[0] : null;
   const pr = pg.pricing || {};
   const est = pr.estimated_monthly_total;
   const basisLabel = pr.base_sharing_label || (pr.base_sharing_count ? sharingLabel(pr.base_sharing_count) : null);
   const sharingTxt = (pg.sharing_options || []).map((s) => sharingLabel(s).replace(" Occupancy", "")).join(" · ") || "Not disclosed";
   const miniAmenities = (pg.amenities || []).slice(0, 4).map((a) => `<span class="mini-tag">${esc(a.label)}</span>`).join("");
   const extraCount = Math.max(0, (pg.amenities || []).length - 4);
+  const srcShort = pg.source_name ? pg.source_name.replace(" (ODbL)", "") : "Not disclosed";
 
   return `
     <article class="pg-card" data-card-id="${pg.id}">
-      <div class="pg-card-media" data-nav="/pg/${esc(pg.slug)}">
-        <img src="${esc(img)}" alt="${esc(pg.name)} — ${esc(pg.locality)}" loading="lazy" />
+      <div class="pg-card-media ${hasPhoto ? "" : "pg-card-no-photo"}" data-nav="/pg/${esc(pg.slug)}">
+        ${hasPhoto
+          ? `<img src="${esc(img)}" alt="${esc(pg.name)} — ${esc(pg.locality)}" loading="lazy" />`
+          : `<div class="no-photo-placeholder">${icon("building")}<span>Photo not disclosed</span></div>`}
         <div class="pg-media-badges">
           ${pg.is_demo ? `<span class="badge badge-demo">Demo Data</span>` : ""}
           ${pg.is_featured ? `<span class="badge badge-featured">${esc(pg.featured_label || "Featured")}</span>` : ""}
@@ -96,8 +129,9 @@ export function pgCard(pg, { isCompared = false, compareFull = false, compareCou
           <div class="pg-card-loc">
             ${icon("pin")}
             <span>${esc(pg.locality)}, ${esc(pg.city)}</span>
-            ${pg.distance_km != null ? `<span class="badge badge-warning" style="margin-left:auto;">~${pg.distance_km} km est.</span>` : ""}
+            ${pg.distance_km != null && !showAitDistance ? `<span class="badge badge-warning" style="margin-left:auto;">~${pg.distance_km} km est.</span>` : ""}
           </div>
+          ${(showAitDistance || pg.near_ait) ? formatAitDistanceChips(pg) : ""}
         </div>
 
         <div class="pg-price-box">
@@ -117,24 +151,27 @@ export function pgCard(pg, { isCompared = false, compareFull = false, compareCou
         </div>
 
         <div class="pg-amenities-mini">
-          ${miniAmenities}
+          ${miniAmenities || `<span class="mini-tag">Amenities: Not disclosed</span>`}
           ${extraCount > 0 ? `<span class="mini-tag">+${extraCount} more</span>` : ""}
         </div>
 
-        <div style="margin-top:0.15rem;">
+        <div style="margin-top:0.15rem;display:flex;flex-wrap:wrap;gap:0.35rem;align-items:center;">
           ${verificationBadge(pg.verification_status, pg.is_demo)}
+          <span class="text-xs muted" title="Data source">Source: ${esc(srcShort)}</span>
         </div>
 
         <div class="pg-updated-row">
-          <span>${icon("clock")} ${esc(relativeDays(pg.last_updated_at))}</span>
+          <span>${icon("clock")} ${esc(relativeDays(pg.source_last_checked_at || pg.last_updated_at))}</span>
           ${pg.ratings && pg.ratings.count > 0 ? `<span style="display:inline-flex;align-items:center;gap:0.2rem;font-weight:600;color:var(--ink);">${icon("star")} ${pg.ratings.overall} (${pg.ratings.count}${pg.ratings.demo_count ? " demo" : ""})</span>` : `<span class="muted">No reviews yet</span>`}
         </div>
       </div>
-      <div class="pg-card-footer">
+      <div class="pg-card-footer" style="flex-wrap:wrap;">
         <button type="button" class="btn btn-primary btn-sm" data-nav="/pg/${esc(pg.slug)}">View Details</button>
         <button type="button" class="btn ${isCompared ? "btn-soft" : "btn-secondary"} btn-sm" data-compare-id="${pg.id}" aria-pressed="${isCompared}" ${!isCompared && compareFull ? "disabled title='Maximum 4 PGs selected'" : ""}>
           ${compareBtnLabel(isCompared, compareCount)}
         </button>
+        ${pg.has_confirmed_phone && pg.confirmed_phone ? `<a class="btn btn-soft btn-sm" href="tel:${esc(pg.confirmed_phone)}">${icon("phone")} Call</a>` : ""}
+        ${pg.has_confirmed_whatsapp && pg.confirmed_whatsapp ? `<a class="btn btn-soft btn-sm" target="_blank" rel="noopener noreferrer" href="https://wa.me/${esc(pg.confirmed_whatsapp.replace(/\D/g, ""))}">${icon("phone")} WhatsApp</a>` : ""}
       </div>
     </article>
   `;
@@ -195,13 +232,14 @@ export function pricingBreakdownCard(pg, { isCompared = false, compareFull = fal
       </div>
 
       <div class="pricing-actions">
-        ${pg.contact_phone ? `<a class="btn btn-primary btn-block" href="tel:${esc(pg.contact_phone)}">${icon("phone")} Call Owner (${esc(pg.contact_phone)})</a>` : ""}
-        ${pg.contact_whatsapp ? `<a class="btn btn-soft btn-block" target="_blank" rel="noopener noreferrer" href="https://wa.me/${esc(pg.contact_whatsapp.replace(/\D/g, ""))}">${icon("phone")} WhatsApp Owner</a>` : ""}
+        ${pg.has_confirmed_phone && pg.confirmed_phone ? `<a class="btn btn-primary btn-block" href="tel:${esc(pg.confirmed_phone)}">${icon("phone")} Call (${esc(pg.confirmed_phone)})</a>` : ""}
+        ${pg.has_confirmed_whatsapp && pg.confirmed_whatsapp ? `<a class="btn btn-soft btn-block" target="_blank" rel="noopener noreferrer" href="https://wa.me/${esc(pg.confirmed_whatsapp.replace(/\D/g, ""))}">${icon("phone")} WhatsApp</a>` : ""}
         ${pg.official_website ? `<a class="btn btn-secondary btn-block" target="_blank" rel="noopener noreferrer" href="${esc(pg.official_website)}">${icon("globe")} Visit Official Website</a>` : ""}
-        ${!pg.contact_available ? `
+        ${pg.source_url && pg.source_url !== pg.official_website ? `<a class="btn btn-ghost btn-sm btn-block" target="_blank" rel="noopener noreferrer" href="${esc(pg.source_url)}">${icon("globe")} View Source Record (${esc(pg.source_name || "Source")})</a>` : ""}
+        ${!(pg.has_confirmed_phone || pg.has_confirmed_whatsapp || pg.official_website) ? `
           <div class="callout callout-info">
             ${icon("alert")}
-            <div class="text-xs"><strong>Owner contact not disclosed.</strong> ${pg.is_demo ? "This is a demo listing — Namma Stay never invents fake phone numbers or external URLs." : "The owner has not provided public contact details yet."}</div>
+            <div class="text-xs"><strong>Confirmed public contact not disclosed.</strong> Namma Stay shows Call/WhatsApp buttons only after confirming a phone number belongs to the property.</div>
           </div>
         ` : ""}
         <div class="pricing-action-pair">
