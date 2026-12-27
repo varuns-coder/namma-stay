@@ -1,0 +1,632 @@
+// Reusable UI Components for Namma Stay
+import { api, esc, fmtDate, fmtINR, relativeDays } from "./api.js";
+import { brandLogo, icon } from "./icons.js";
+
+const VER_BADGE_MAP = {
+  verified: { label: "Verified listing", cls: "badge-success", ic: "shield" },
+  owner_provided: { label: "Owner-provided details", cls: "badge-info", ic: "user" },
+  pending: { label: "Verification pending", cls: "badge-warning", ic: "clock" },
+  needs_update: { label: "Information needs updating", cls: "badge-danger", ic: "alert" },
+};
+
+export function verificationBadge(status, isDemo = false) {
+  const meta = VER_BADGE_MAP[status] || VER_BADGE_MAP.pending;
+  const title = isDemo && status === "verified"
+    ? "Demo preview badge — illustrates completed verification, not a real property check."
+    : meta.label;
+  return `<span class="badge ${meta.cls}" title="${esc(title)}">${icon(meta.ic)}<span>${esc(meta.label)}${isDemo && status === "verified" ? " (Demo)" : ""}</span></span>`;
+}
+
+export function genderLabel(cat) {
+  if (cat === "boys") return "Boys PG";
+  if (cat === "girls") return "Girls PG";
+  return "Unisex / Co-Living";
+}
+
+export function sharingLabel(count) {
+  const n = Number(count);
+  if (n === 1) return "Single Occupancy";
+  if (n === 2) return "Double Sharing";
+  if (n === 3) return "Triple Sharing";
+  if (n === 4) return "Four Sharing";
+  return Number.isFinite(n) && n > 0 ? `${n} Sharing` : "Not disclosed";
+}
+
+export function compareBtnLabel(isCompared, count = 0) {
+  const suffix = count > 0 ? ` (${count}/4)` : "";
+  return isCompared ? `${icon("check")} Added${suffix}` : `${icon("compare")} Compare${suffix}`;
+}
+
+export function disclosureBadge(pr) {
+  const disclosed = Number(pr?.disclosed_recurring_count ?? Math.round(((pr?.transparency_score ?? 0) / 100) * 5));
+  const total = Number(pr?.total_recurring_fields ?? 5);
+  const hasMetered = (pr?.metered_items?.length || 0) > 0;
+  if (disclosed >= total && !hasMetered) {
+    return {
+      text: "All recurring costs disclosed",
+      cls: "badge-success",
+      title: "Rent, food, electricity, maintenance, and laundry charges are all disclosed.",
+    };
+  }
+  if (disclosed >= total && hasMetered) {
+    return {
+      text: "All recurring costs listed (usage-based)",
+      cls: "badge-info",
+      title: "All recurring items are identified; metered charges depend on actual monthly usage.",
+    };
+  }
+  return {
+    text: `${disclosed} of ${total} recurring costs disclosed`,
+    cls: "badge-warning",
+    title: "Some mandatory recurring charges are marked Not disclosed.",
+  };
+}
+
+export function foodSummary(pg) {
+  if (pg.food_included === 1) return "Food included";
+  if (pg.food_included === 0 && pg.food_charge_monthly > 0) return `Food extra (${fmtINR(pg.food_charge_monthly)}/mo)`;
+  if (pg.food_included === 0) return "Food not included";
+  return "Food not disclosed";
+}
+
+export function pgCard(pg, { isCompared = false, compareFull = false, compareCount = 0 } = {}) {
+  const img = (pg.images && pg.images[0]) || "/images/pg-building-exterior.jpg";
+  const pr = pg.pricing || {};
+  const est = pr.estimated_monthly_total;
+  const basisLabel = pr.base_sharing_label || (pr.base_sharing_count ? sharingLabel(pr.base_sharing_count) : null);
+  const sharingTxt = (pg.sharing_options || []).map((s) => sharingLabel(s).replace(" Occupancy", "")).join(" · ") || "Not disclosed";
+  const miniAmenities = (pg.amenities || []).slice(0, 4).map((a) => `<span class="mini-tag">${esc(a.label)}</span>`).join("");
+  const extraCount = Math.max(0, (pg.amenities || []).length - 4);
+
+  return `
+    <article class="pg-card" data-card-id="${pg.id}">
+      <div class="pg-card-media" data-nav="/pg/${esc(pg.slug)}">
+        <img src="${esc(img)}" alt="${esc(pg.name)} — ${esc(pg.locality)}" loading="lazy" />
+        <div class="pg-media-badges">
+          ${pg.is_demo ? `<span class="badge badge-demo">Demo Data</span>` : ""}
+          ${pg.is_featured ? `<span class="badge badge-featured">${esc(pg.featured_label || "Featured")}</span>` : ""}
+        </div>
+        <button type="button" class="pg-fav-btn ${pg.is_favorite ? "saved" : ""}" data-fav-id="${pg.id}" aria-label="${pg.is_favorite ? "Remove from saved PGs" : "Save PG"}" title="${pg.is_favorite ? "Saved" : "Save PG"}">
+          ${icon(pg.is_favorite ? "heartFilled" : "heart")}
+        </button>
+      </div>
+      <div class="pg-card-body">
+        <div>
+          <h3 class="pg-card-title" data-nav="/pg/${esc(pg.slug)}">${esc(pg.name)}</h3>
+          <div class="pg-card-loc">
+            ${icon("pin")}
+            <span>${esc(pg.locality)}, ${esc(pg.city)}</span>
+            ${pg.distance_km != null ? `<span class="badge badge-warning" style="margin-left:auto;">~${pg.distance_km} km est.</span>` : ""}
+          </div>
+        </div>
+
+        <div class="pg-price-box">
+          <div>
+            <div class="pg-price-main">${pr.min_rent != null ? `${fmtINR(pr.min_rent)}/mo` : "Not disclosed"}</div>
+            <div class="pg-price-sub">${basisLabel ? `From ${esc(basisLabel)}` : `Base rent (${esc(sharingTxt)})`}</div>
+          </div>
+          <div style="text-align:right;">
+            <div class="text-xs tabular" style="font-weight:700;color:var(--ink);">${est != null ? `${fmtINR(est)}/mo` : "Not disclosed"}</div>
+            <div class="pg-price-sub">${est != null ? (pr.is_partial ? "Est. total (partial)*" : "Est. monthly total") : "Insufficient cost data"}</div>
+          </div>
+        </div>
+
+        <div class="pg-meta-row">
+          <span class="badge badge-neutral">${esc(genderLabel(pg.gender_category))}</span>
+          <span class="badge badge-neutral">${icon("utensils")} ${esc(foodSummary(pg))}</span>
+        </div>
+
+        <div class="pg-amenities-mini">
+          ${miniAmenities}
+          ${extraCount > 0 ? `<span class="mini-tag">+${extraCount} more</span>` : ""}
+        </div>
+
+        <div style="margin-top:0.15rem;">
+          ${verificationBadge(pg.verification_status, pg.is_demo)}
+        </div>
+
+        <div class="pg-updated-row">
+          <span>${icon("clock")} ${esc(relativeDays(pg.last_updated_at))}</span>
+          ${pg.ratings && pg.ratings.count > 0 ? `<span style="display:inline-flex;align-items:center;gap:0.2rem;font-weight:600;color:var(--ink);">${icon("star")} ${pg.ratings.overall} (${pg.ratings.count}${pg.ratings.demo_count ? " demo" : ""})</span>` : `<span class="muted">No reviews yet</span>`}
+        </div>
+      </div>
+      <div class="pg-card-footer">
+        <button type="button" class="btn btn-primary btn-sm" data-nav="/pg/${esc(pg.slug)}">View Details</button>
+        <button type="button" class="btn ${isCompared ? "btn-soft" : "btn-secondary"} btn-sm" data-compare-id="${pg.id}" aria-pressed="${isCompared}" ${!isCompared && compareFull ? "disabled title='Maximum 4 PGs selected'" : ""}>
+          ${compareBtnLabel(isCompared, compareCount)}
+        </button>
+      </div>
+    </article>
+  `;
+}
+
+export function pricingBreakdownCard(pg, { isCompared = false, compareFull = false, compareCount = 0 } = {}) {
+  const pr = pg.pricing || {};
+  const disc = disclosureBadge(pr);
+  const basisLabel = pr.base_sharing_label || (pr.base_sharing_count ? sharingLabel(pr.base_sharing_count) : null);
+  const basisDetail = pr.base_room_type && pr.base_room_type !== basisLabel ? pr.base_room_type : basisLabel;
+
+  const rows = (pr.breakdown || []).map((item) => {
+    let valHtml = esc(item.display);
+    if (item.status === "included") valHtml = `<span style="color:var(--ok);">${esc(item.display)}</span>`;
+    if (item.status === "not_disclosed") valHtml = `<span style="color:var(--danger);font-weight:600;">Not disclosed</span>`;
+    if (item.status === "metered") valHtml = `<span style="color:var(--warn);font-weight:600;">${esc(item.display)}</span>`;
+    return `<tr><td>${esc(item.label)}</td><td>${valHtml}</td></tr>`;
+  }).join("");
+
+  return `
+    <div class="detail-section pricing-sticky" aria-labelledby="pricing-heading">
+      <div class="pricing-card-head">
+        <h2 id="pricing-heading" style="margin:0;">${icon("wallet")} Transparent Monthly Cost</h2>
+        <span class="badge ${disc.cls}" title="${esc(disc.title)}">${esc(disc.text)}</span>
+      </div>
+      <p class="text-xs muted" style="margin:0 0 0.75rem;">
+        Estimated recurring monthly expense — missing charges are marked <strong>Not disclosed</strong>, never guessed.
+      </p>
+
+      <table class="pricing-table" aria-label="Monthly recurring cost breakdown">
+        <tbody>${rows}</tbody>
+      </table>
+
+      <div class="pricing-total-row">
+        <div>
+          <div style="font-weight:700;font-size:0.9rem;">Estimated Monthly Total</div>
+          ${basisDetail ? `<div class="estimate-basis-line">Calculated using the <strong>${esc(basisDetail)}</strong> room</div>` : ""}
+          <div class="text-xs muted">${pr.estimated_monthly_total != null ? (pr.is_partial ? "Partial estimate — excludes metered or undisclosed items" : "Includes all disclosed mandatory recurring costs") : "Insufficient disclosed data to calculate total"}</div>
+        </div>
+        <strong class="tabular">${pr.estimated_monthly_total != null ? `${fmtINR(pr.estimated_monthly_total)}<span class="pricing-unit">/mo</span>` : "N/A"}</strong>
+      </div>
+
+      ${(pr.missing_items?.length || pr.metered_items?.length) ? `
+        <div class="callout callout-warn" style="margin-bottom:0.8rem;">
+          ${icon("alert")}
+          <div class="text-xs">
+            ${pr.metered_items?.length ? `<div><strong>Variable:</strong> ${esc(pr.metered_items.join(", "))}</div>` : ""}
+            ${pr.missing_items?.length ? `<div><strong>Not disclosed:</strong> ${esc(pr.missing_items.join(", "))}</div>` : ""}
+          </div>
+        </div>
+      ` : ""}
+
+      <div class="pricing-separates">
+        <div class="pricing-sep-row"><span class="muted">Security deposit (refundable)</span><strong class="tabular">${fmtINR(pr.security_deposit)}</strong></div>
+        <div class="pricing-sep-row"><span class="muted">One-time charges</span><strong class="tabular">${fmtINR(pr.one_time_charges)}</strong></div>
+        ${pr.one_time_charges_note ? `<div class="text-xs muted">Note: ${esc(pr.one_time_charges_note)}</div>` : ""}
+        ${pr.optional_charges_note ? `<div class="text-xs muted" style="margin-top:0.15rem;"><strong>Optional:</strong> ${esc(pr.optional_charges_note)}</div>` : ""}
+      </div>
+
+      <div class="pricing-actions">
+        ${pg.contact_phone ? `<a class="btn btn-primary btn-block" href="tel:${esc(pg.contact_phone)}">${icon("phone")} Call Owner (${esc(pg.contact_phone)})</a>` : ""}
+        ${pg.contact_whatsapp ? `<a class="btn btn-soft btn-block" target="_blank" rel="noopener noreferrer" href="https://wa.me/${esc(pg.contact_whatsapp.replace(/\D/g, ""))}">${icon("phone")} WhatsApp Owner</a>` : ""}
+        ${pg.official_website ? `<a class="btn btn-secondary btn-block" target="_blank" rel="noopener noreferrer" href="${esc(pg.official_website)}">${icon("globe")} Visit Official Website</a>` : ""}
+        ${!pg.contact_available ? `
+          <div class="callout callout-info">
+            ${icon("alert")}
+            <div class="text-xs"><strong>Owner contact not disclosed.</strong> ${pg.is_demo ? "This is a demo listing — Namma Stay never invents fake phone numbers or external URLs." : "The owner has not provided public contact details yet."}</div>
+          </div>
+        ` : ""}
+        <div class="pricing-action-pair">
+          <button type="button" class="btn ${isCompared ? "btn-soft" : "btn-secondary"} btn-sm" data-compare-id="${pg.id}" aria-pressed="${isCompared}" ${!isCompared && compareFull ? "disabled title='Maximum 4 PGs selected'" : ""}>${compareBtnLabel(isCompared, compareCount)}</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-fav-id="${pg.id}" aria-pressed="${Boolean(pg.is_favorite)}">${icon(pg.is_favorite ? "heartFilled" : "heart")} ${pg.is_favorite ? "Saved" : "Save PG"}</button>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-report-pg="${pg.id}">${icon("flag")} Report incorrect info</button>
+      </div>
+    </div>
+  `;
+}
+
+export function showToast(message, type = "info") {
+  const region = document.getElementById("toast-region");
+  if (!region) return;
+  const el = document.createElement("div");
+  el.className = `toast ${type === "error" ? "toast-error" : type === "success" ? "toast-success" : ""}`;
+  el.textContent = message;
+  region.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transition = "opacity 250ms ease";
+    setTimeout(() => el.remove(), 260);
+  }, 3600);
+}
+
+export function closeModal() {
+  const root = document.getElementById("modal-root");
+  if (root) root.innerHTML = "";
+}
+
+export function openLightbox(src, alt = "PG Photo") {
+  const root = document.getElementById("modal-root");
+  root.innerHTML = `
+    <div class="modal-backdrop" data-close-modal>
+      <div class="modal-box" style="max-width:860px;padding:0.75rem;background:#0f1917;" role="dialog" aria-modal="true" aria-label="Property photo viewer">
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+        <img src="${esc(src)}" alt="${esc(alt)}" style="width:100%;max-height:78vh;object-fit:contain;border-radius:12px;" />
+      </div>
+    </div>
+  `;
+  root.querySelectorAll("[data-close-modal]").forEach((el) => {
+    el.addEventListener("click", (e) => { if (e.target === el || el.classList.contains("modal-close")) closeModal(); });
+  });
+}
+
+export function openReportModal({ targetType, targetId, targetLabel, onDone }) {
+  const root = document.getElementById("modal-root");
+  root.innerHTML = `
+    <div class="modal-backdrop" data-close-modal>
+      <div class="modal-box" role="dialog" aria-modal="true" aria-label="Report listing or review">
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+        <h2 style="margin:0 0 0.35rem;font-size:1.25rem;">Report ${targetType === "review" ? "Review" : "Listing"}</h2>
+        <p class="text-sm muted" style="margin:0 0 1rem;">Help keep Namma Stay trustworthy: <strong>${esc(targetLabel || "")}</strong></p>
+        <form id="report-form" style="display:flex;flex-direction:column;gap:0.85rem;">
+          <div class="field">
+            <label for="report-reason">Reason</label>
+            <select id="report-reason" class="select" required>
+              <option value="Outdated or incorrect pricing">Outdated or incorrect pricing</option>
+              <option value="Missing or misleading amenities">Missing or misleading amenities</option>
+              <option value="Incorrect address or map pin">Incorrect address or map pin</option>
+              <option value="Fake or abusive content">Fake or abusive content</option>
+              <option value="Property closed or unavailable">Property closed or unavailable</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="report-details">Additional details</label>
+            <textarea id="report-details" class="textarea" placeholder="Share what looked inaccurate so our moderators can verify it..."></textarea>
+          </div>
+          <div id="report-err" class="callout callout-danger" hidden></div>
+          <button type="submit" class="btn btn-primary btn-block">Submit Report</button>
+        </form>
+      </div>
+    </div>
+  `;
+  root.querySelectorAll("[data-close-modal]").forEach((el) => {
+    el.addEventListener("click", (e) => { if (e.target === el || el.classList.contains("modal-close")) closeModal(); });
+  });
+  root.querySelector("#report-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = root.querySelector("#report-err");
+    errEl.hidden = true;
+    try {
+      const res = await api.post("/api/reports", {
+        target_type: targetType,
+        target_id: targetId,
+        reason: root.querySelector("#report-reason").value,
+        details: root.querySelector("#report-details").value,
+      });
+      closeModal();
+      showToast(res.message || "Report submitted.", "success");
+      if (onDone) onDone();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.hidden = false;
+    }
+  });
+}
+
+// Reusable Auth Form Renderer (used inside both /login page and Guest Login Modal)
+export function mountAuthUI(container, {
+  initialMode = "email",
+  reasonText = "",
+  googleEnabled = false,
+  onSuccess = null,
+  onNavigateLegal = null,
+}) {
+  let method = initialMode; // "email" | "phone"
+  let emailSub = "login"; // "login" | "register" | "forgot" | "reset"
+  let otpSent = false;
+  let phoneVal = "";
+  let demoOtp = "";
+  let demoResetToken = "";
+
+  function render() {
+    container.innerHTML = `
+      <div style="text-align:center;margin-bottom:1rem;">
+        <div style="display:inline-flex;align-items:center;gap:0.5rem;margin-bottom:0.4rem;">
+          ${brandLogo(34)}
+          <strong style="font-size:1.25rem;letter-spacing:-0.02em;">Namma Stay</strong>
+        </div>
+        <p class="text-sm muted" style="margin:0;">${esc(reasonText || "Sign in to save PGs, submit reviews, or manage listings.")}</p>
+      </div>
+
+      <button type="button" class="btn btn-secondary btn-block" id="btn-google-signin" style="margin-bottom:0.75rem;">
+        ${icon("google")} Continue with Google
+      </button>
+      ${!googleEnabled ? `<div class="text-xs muted" style="text-align:center;margin:-0.35rem 0 0.75rem;">Google OAuth endpoint ready — add <code>GOOGLE_CLIENT_ID</code> in <code>.env</code> to activate live sign-in.</div>` : ""}
+
+      <div class="divider-text">or continue with</div>
+
+      <div class="auth-tabs" role="tablist">
+        <button type="button" class="auth-tab ${method === "email" ? "active" : ""}" data-method="email" role="tab">Email</button>
+        <button type="button" class="auth-tab ${method === "phone" ? "active" : ""}" data-method="phone" role="tab">Phone OTP</button>
+      </div>
+
+      <div id="auth-msg" hidden style="margin-bottom:0.8rem;"></div>
+
+      ${method === "email" ? renderEmailForm() : renderPhoneForm()}
+
+      <div class="text-xs muted" style="margin-top:1.1rem;text-align:center;line-height:1.5;">
+        By continuing, you agree to our <a href="#/terms" data-legal="terms">Terms of Service</a> and <a href="#/privacy" data-legal="privacy">Privacy Policy</a>.
+      </div>
+    `;
+
+    container.querySelectorAll("[data-method]").forEach((btn) => {
+      btn.addEventListener("click", () => { method = btn.dataset.method; render(); });
+    });
+
+    container.querySelectorAll("[data-legal]").forEach((a) => {
+      a.addEventListener("click", (e) => {
+        if (onNavigateLegal) {
+          e.preventDefault();
+          onNavigateLegal(`/${a.dataset.legal}`);
+        }
+      });
+    });
+
+    container.querySelector("#btn-google-signin")?.addEventListener("click", async () => {
+      try {
+        await api.post("/api/auth/google", { id_token: "" });
+      } catch (err) {
+        setMsg(err.message, "info");
+      }
+    });
+
+    bindEmailHandlers();
+    bindPhoneHandlers();
+  }
+
+  function setMsg(text, tone = "danger") {
+    const el = container.querySelector("#auth-msg");
+    if (!el) return;
+    el.className = `callout callout-${tone === "success" ? "ok" : tone === "info" ? "info" : "danger"}`;
+    el.textContent = text;
+    el.hidden = false;
+  }
+
+  function renderEmailForm() {
+    if (emailSub === "register") {
+      return `
+        <form id="auth-register-form" style="display:flex;flex-direction:column;gap:0.75rem;">
+          <div class="field"><label for="reg-name">Full name</label><input id="reg-name" class="input" required placeholder="e.g. Priya Nair" /></div>
+          <div class="field"><label for="reg-email">Email address</label><input id="reg-email" class="input" type="email" required placeholder="you@example.com" /></div>
+          <div class="field"><label for="reg-pw">Password (min 8 chars)</label><input id="reg-pw" class="input" type="password" minlength="8" required /></div>
+          <div class="field">
+            <label for="reg-type">I am joining as</label>
+            <select id="reg-type" class="select">
+              <option value="user">Student / Working Professional</option>
+              <option value="owner">PG Owner (submit &amp; manage listings)</option>
+            </select>
+          </div>
+          <button type="submit" class="btn btn-primary btn-block">Create Account</button>
+          <div class="text-xs" style="text-align:center;">Already have an account? <button type="button" class="btn-ghost" style="border:none;padding:0;color:var(--brand);font-weight:600;" data-esub="login">Log in</button></div>
+        </form>`;
+    }
+    if (emailSub === "forgot") {
+      return `
+        <form id="auth-forgot-form" style="display:flex;flex-direction:column;gap:0.75rem;">
+          <div class="field"><label for="fg-email">Account email</label><input id="fg-email" class="input" type="email" required placeholder="you@example.com" /></div>
+          <button type="submit" class="btn btn-primary btn-block">Send Reset Token</button>
+          <div class="text-xs" style="text-align:center;"><button type="button" class="btn-ghost" style="border:none;padding:0;color:var(--brand);font-weight:600;" data-esub="login">Back to login</button></div>
+        </form>`;
+    }
+    if (emailSub === "reset") {
+      return `
+        <form id="auth-reset-form" style="display:flex;flex-direction:column;gap:0.75rem;">
+          ${demoResetToken ? `<div class="callout callout-info text-xs">Demo token: <code style="word-break:break-all;">${esc(demoResetToken)}</code></div>` : ""}
+          <div class="field"><label for="rs-token">Reset token</label><input id="rs-token" class="input" required value="${esc(demoResetToken)}" /></div>
+          <div class="field"><label for="rs-pw">New password (min 8 chars)</label><input id="rs-pw" class="input" type="password" minlength="8" required /></div>
+          <button type="submit" class="btn btn-primary btn-block">Reset Password</button>
+          <div class="text-xs" style="text-align:center;"><button type="button" class="btn-ghost" style="border:none;padding:0;color:var(--brand);font-weight:600;" data-esub="login">Back to login</button></div>
+        </form>`;
+    }
+    return `
+      <form id="auth-login-form" style="display:flex;flex-direction:column;gap:0.75rem;">
+        <div class="field"><label for="lg-email">Email address</label><input id="lg-email" class="input" type="email" required placeholder="you@example.com" /></div>
+        <div class="field"><label for="lg-pw">Password</label><input id="lg-pw" class="input" type="password" required /></div>
+        <div style="text-align:right;margin-top:-0.35rem;">
+          <button type="button" class="btn-ghost text-xs" style="border:none;padding:0;color:var(--brand);" data-esub="forgot">Forgot Password?</button>
+        </div>
+        <button type="submit" class="btn btn-primary btn-block">Log In with Email</button>
+        <div class="text-xs" style="text-align:center;">New to Namma Stay? <button type="button" class="btn-ghost" style="border:none;padding:0;color:var(--brand);font-weight:600;" data-esub="register">Create an account</button></div>
+        <div style="margin-top:0.5rem;padding:0.6rem;border-radius:10px;background:var(--surface-alt);" class="text-xs muted">
+          <strong>Demo accounts:</strong>
+          User: <code>priya.demo@nammastay.example</code> / <code>DemoPass#123</code><br/>
+          Owner: <code>owner.demo@nammastay.example</code> / <code>OwnerPass#123</code><br/>
+          Admin: <code>admin.demo@nammastay.example</code> / <code>AdminPass#123</code>
+        </div>
+      </form>`;
+  }
+
+  function renderPhoneForm() {
+    if (!otpSent) {
+      return `
+        <form id="auth-otp-send-form" style="display:flex;flex-direction:column;gap:0.75rem;">
+          <div class="field">
+            <label for="ph-num">Mobile number (India)</label>
+            <input id="ph-num" class="input" type="tel" required placeholder="9876543210" value="${esc(phoneVal)}" />
+          </div>
+          <button type="submit" class="btn btn-primary btn-block">Send 6-Digit OTP</button>
+          <p class="text-xs muted" style="margin:0;text-align:center;">5-min expiry · 3 retry limit · 30s resend cooldown.</p>
+        </form>`;
+    }
+    return `
+      <form id="auth-otp-verify-form" style="display:flex;flex-direction:column;gap:0.75rem;">
+        ${demoOtp ? `<div class="callout callout-info text-xs"><strong>Demo Mode OTP:</strong> <code>${esc(demoOtp)}</code> (SMS gateway not configured locally)</div>` : ""}
+        <div class="field"><label for="otp-code">Enter 6-digit OTP sent to ${esc(phoneVal)}</label><input id="otp-code" class="input" inputmode="numeric" maxlength="6" required placeholder="123456" /></div>
+        <div class="field"><label for="otp-name">Your name (for new accounts)</label><input id="otp-name" class="input" placeholder="Optional" /></div>
+        <button type="submit" class="btn btn-primary btn-block">Verify OTP &amp; Continue</button>
+        <div style="display:flex;justify-content:space-between;" class="text-xs">
+          <button type="button" class="btn-ghost" style="border:none;padding:0;color:var(--brand);" id="otp-change-phone">Change number</button>
+          <button type="button" class="btn-ghost" style="border:none;padding:0;color:var(--brand);" id="otp-resend">Resend OTP</button>
+        </div>
+      </form>`;
+  }
+
+  function bindEmailHandlers() {
+    container.querySelectorAll("[data-esub]").forEach((btn) => {
+      btn.addEventListener("click", () => { emailSub = btn.dataset.esub; render(); });
+    });
+
+    container.querySelector("#auth-login-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api.post("/api/auth/login", {
+          email: container.querySelector("#lg-email").value,
+          password: container.querySelector("#lg-pw").value,
+        });
+        if (onSuccess) onSuccess(res.user, res);
+      } catch (err) {
+        setMsg(err.message);
+      }
+    });
+
+    container.querySelector("#auth-register-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api.post("/api/auth/register", {
+          name: container.querySelector("#reg-name").value,
+          email: container.querySelector("#reg-email").value,
+          password: container.querySelector("#reg-pw").value,
+          account_type: container.querySelector("#reg-type").value,
+        });
+        if (res.demo_verify_token) {
+          showToast(`Account created! Demo email verify token available in Profile.`, "success");
+        }
+        if (onSuccess) onSuccess(res.user, res);
+      } catch (err) {
+        setMsg(err.message);
+      }
+    });
+
+    container.querySelector("#auth-forgot-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api.post("/api/auth/forgot-password", {
+          email: container.querySelector("#fg-email").value,
+        });
+        demoResetToken = res.demo_reset_token || "";
+        emailSub = "reset";
+        render();
+        setMsg(res.message, "info");
+      } catch (err) {
+        setMsg(err.message);
+      }
+    });
+
+    container.querySelector("#auth-reset-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api.post("/api/auth/reset-password", {
+          token: container.querySelector("#rs-token").value,
+          new_password: container.querySelector("#rs-pw").value,
+        });
+        emailSub = "login";
+        render();
+        setMsg(res.message, "success");
+      } catch (err) {
+        setMsg(err.message);
+      }
+    });
+  }
+
+  function bindPhoneHandlers() {
+    container.querySelector("#auth-otp-send-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      phoneVal = container.querySelector("#ph-num").value;
+      try {
+        const res = await api.post("/api/auth/otp/send", { phone: phoneVal });
+        phoneVal = res.phone;
+        demoOtp = res.demo_otp || "";
+        otpSent = true;
+        render();
+      } catch (err) {
+        setMsg(err.message);
+      }
+    });
+
+    container.querySelector("#auth-otp-verify-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api.post("/api/auth/otp/verify", {
+          phone: phoneVal,
+          otp: container.querySelector("#otp-code").value,
+          name: container.querySelector("#otp-name").value,
+        });
+        if (onSuccess) onSuccess(res.user, res);
+      } catch (err) {
+        setMsg(err.message);
+      }
+    });
+
+    container.querySelector("#otp-change-phone")?.addEventListener("click", () => { otpSent = false; demoOtp = ""; render(); });
+    container.querySelector("#otp-resend")?.addEventListener("click", async () => {
+      try {
+        const res = await api.post("/api/auth/otp/send", { phone: phoneVal });
+        demoOtp = res.demo_otp || "";
+        render();
+        setMsg("New OTP sent.", "success");
+      } catch (err) {
+        setMsg(err.message);
+      }
+    });
+  }
+
+  render();
+}
+
+export function openAuthModal({ reasonText, googleEnabled, onSuccess, onNavigateLegal }) {
+  const root = document.getElementById("modal-root");
+  root.innerHTML = `
+    <div class="modal-backdrop" data-close-modal>
+      <div class="modal-box" role="dialog" aria-modal="true" aria-label="Sign in to Namma Stay">
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+        <div id="auth-modal-inner"></div>
+      </div>
+    </div>
+  `;
+  root.querySelectorAll("[data-close-modal]").forEach((el) => {
+    el.addEventListener("click", (e) => { if (e.target === el || el.classList.contains("modal-close")) closeModal(); });
+  });
+  mountAuthUI(root.querySelector("#auth-modal-inner"), {
+    reasonText,
+    googleEnabled,
+    onSuccess: (user, meta) => {
+      closeModal();
+      if (onSuccess) onSuccess(user, meta);
+    },
+    onNavigateLegal: (path) => {
+      closeModal();
+      if (onNavigateLegal) onNavigateLegal(path);
+    },
+  });
+}
+
+export function renderRatingBars(ratings) {
+  const items = [
+    ["Cleanliness", ratings.cleanliness],
+    ["Food quality", ratings.food_quality],
+    ["Safety", ratings.safety],
+    ["Staff behaviour", ratings.staff_behaviour],
+    ["Facilities", ratings.facilities],
+    ["Value for money", ratings.value_for_money],
+  ];
+  return items.map(([label, val]) => {
+    const pct = val != null ? Math.round((Number(val) / 5) * 100) : 0;
+    return `
+      <div class="rating-bar-row">
+        <span class="muted">${esc(label)}</span>
+        <div class="rating-track"><div class="rating-fill" style="width:${pct}%"></div></div>
+        <strong class="tabular">${val != null ? val : "—"}</strong>
+      </div>`;
+  }).join("");
+}
+
+export function renderEmptyState(title, message, ctaHtml = "") {
+  return `
+    <div class="empty-state">
+      <div style="display:inline-flex;width:48px;height:48px;border-radius:14px;background:var(--brand-soft);color:var(--brand);align-items:center;justify-content:center;">${icon("search")}</div>
+      <h3>${esc(title)}</h3>
+      <p>${esc(message)}</p>
+      ${ctaHtml}
+    </div>
+  `;
+}
+
+export { fmtDate };

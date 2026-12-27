@@ -1,0 +1,1959 @@
+"""
+Namma Stay — Zero-Dependency Full-Stack HTTP Server & REST API.
+Run locally: python backend/server.py
+Open: http://127.0.0.1:8000
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import http.cookies
+import json
+import mimetypes
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+# Support both package import (from backend import server / Vercel api/index.py)
+# and direct execution (python backend/server.py).
+try:
+    from .db import (
+        BASE_DIR,
+        UPLOADS_DIR,
+        ensure_db_ready,
+        get_connection,
+        hash_password,
+        hash_token,
+        haversine_km,
+        hydrate_pg,
+        init_schema,
+        seed_database,
+        slugify,
+        utc_now_iso,
+        verify_password,
+    )
+except ImportError:
+    from db import (
+        BASE_DIR,
+        UPLOADS_DIR,
+        ensure_db_ready,
+        get_connection,
+        hash_password,
+        hash_token,
+        haversine_km,
+        hydrate_pg,
+        init_schema,
+        seed_database,
+        slugify,
+        utc_now_iso,
+        verify_password,
+    )
+
+PUBLIC_DIR = BASE_DIR / "frontend"
+HOST = os.environ.get("HOST", "127.0.0.1")
+PORT = int(os.environ.get("PORT", "8000"))
+SESSION_TTL_DAYS = int(os.environ.get("SESSION_TTL_DAYS", "7"))
+SESSION_COOKIE_NAME = "namma_stay_session"
+
+
+def _load_dotenv(env_path: Path) -> None:
+    if not env_path.exists():
+        return
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip())
+
+
+_load_dotenv(BASE_DIR / ".env")
+
+DEMO_MODE = os.environ.get("DEMO_MODE", "true").lower() == "true"
+EXPOSE_DEMO_OTP = os.environ.get("EXPOSE_DEMO_OTP", "true").lower() == "true" and DEMO_MODE
+EXPOSE_DEMO_AUTH_TOKENS = os.environ.get("EXPOSE_DEMO_AUTH_TOKENS", "true").lower() == "true" and DEMO_MODE
+
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+SMS_API_KEY = os.environ.get("SMS_API_KEY", "").strip()
+SMTP_HOST = os.environ.get("SMTP_HOST", "").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+PHONE_RE = re.compile(r"^\+?[0-9]{10,13}$")
+SAFE_URL_RE = re.compile(r"^https?://[^\s/$.?#].[^\s]*$", re.IGNORECASE)
+
+ALLOWED_UPLOAD_EXT = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
+
+VERIFICATION_META = {
+    "verified": {
+        "label": "Verified listing",
+        "tone": "success",
+        "description": "Property details and documents reviewed against Namma Stay's checklist.",
+    },
+    "owner_provided": {
+        "label": "Owner-provided details",
+        "tone": "info",
+        "description": "Details submitted by the PG owner. Independent verification not yet completed.",
+    },
+    "pending": {
+        "label": "Verification pending",
+        "tone": "warning",
+        "description": "Listing submitted and awaiting moderation/verification checks.",
+    },
+    "needs_update": {
+        "label": "Information needs updating",
+        "tone": "danger",
+        "description": "Some pricing or facility details may be outdated or undisclosed.",
+    },
+}
+
+
+def normalize_phone(raw: str) -> str:
+    cleaned = re.sub(r"[\s\-()]+", "", (raw or "").strip())
+    if re.fullmatch(r"[6-9]\d{9}", cleaned):
+        return f"+91{cleaned}"
+    if re.fullmatch(r"91[6-9]\d{9}", cleaned):
+        return f"+{cleaned}"
+    return cleaned
+
+
+def is_valid_url(url: str | None) -> bool:
+    if not url:
+        return False
+    return bool(SAFE_URL_RE.match(url.strip()))
+
+
+def safe_int(val: Any, default: int | None = None, min_val: int | None = None, max_val: int | None = None) -> int | None:
+    if val is None or val == "":
+        return default
+    try:
+        n = int(float(val))
+    except (ValueError, TypeError):
+        return default
+    if min_val is not None and n < min_val:
+        return min_val
+    if max_val is not None and n > max_val:
+        return max_val
+    return n
+
+
+def safe_float(val: Any, default: float | None = None, min_val: float | None = None, max_val: float | None = None) -> float | None:
+    if val is None or val == "":
+        return default
+    try:
+        n = float(val)
+    except (ValueError, TypeError):
+        return default
+    if min_val is not None and n < min_val:
+        return min_val
+    if max_val is not None and n > max_val:
+        return max_val
+    return n
+
+
+def user_public(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    u = dict(row)
+    prefs = {}
+    try:
+        prefs = json.loads(u.get("preferences_json") or "{}")
+    except json.JSONDecodeError:
+        prefs = {}
+    return {
+        "id": u["id"],
+        "name": u["name"],
+        "email": u.get("email"),
+        "phone": u.get("phone"),
+        "role": u["role"],
+        "email_verified": bool(u.get("email_verified")),
+        "phone_verified": bool(u.get("phone_verified")),
+        "city": u.get("city") or "Bengaluru",
+        "preferences": prefs,
+        "status": u.get("status") or "active",
+        "google_linked": bool(u.get("google_sub")),
+        "created_at": u.get("created_at"),
+    }
+
+
+def log_audit(conn: sqlite3.Connection, actor_id: int | None, action: str, target_type: str, target_id: int | None, details: str) -> None:
+    conn.execute(
+        "INSERT INTO audit_logs (actor_user_id, action, target_type, target_id, details, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (actor_id, action, target_type, target_id, details, utc_now_iso()),
+    )
+
+
+def create_session(conn: sqlite3.Connection, user_id: int) -> str:
+    raw = secrets.token_urlsafe(32)
+    expires = (datetime.now(timezone.utc) + timedelta(days=SESSION_TTL_DAYS)).replace(microsecond=0).isoformat()
+    conn.execute(
+        "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+        (hash_token(raw), user_id, expires, utc_now_iso()),
+    )
+    conn.commit()
+    return raw
+
+
+def create_auth_token(conn: sqlite3.Connection, user_id: int, purpose: str, ttl_minutes: int = 30) -> str:
+    raw = secrets.token_urlsafe(24)
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=ttl_minutes)).replace(microsecond=0).isoformat()
+    conn.execute(
+        "INSERT INTO auth_tokens (token_hash, user_id, purpose, expires_at, used, created_at) VALUES (?, ?, ?, ?, 0, ?)",
+        (hash_token(raw), user_id, purpose, expires, utc_now_iso()),
+    )
+    conn.commit()
+    return raw
+
+
+def get_favorite_ids(conn: sqlite3.Connection, user_id: int | None) -> set[int]:
+    if not user_id:
+        return set()
+    rows = conn.execute("SELECT pg_id FROM favorites WHERE user_id = ?", (user_id,)).fetchall()
+    return {int(r["pg_id"]) for r in rows}
+
+
+def query_pgs(
+    conn: sqlite3.Connection,
+    params: dict[str, list[str]],
+    *,
+    user_id: int | None = None,
+    include_unapproved: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    def qp(key: str) -> str:
+        vals = params.get(key, [""])
+        return (vals[0] if vals else "").strip()
+
+    q = qp("q").lower()
+    city = qp("city")
+    locality = qp("locality")
+    landmark_id = safe_int(qp("landmark_id"))
+    gender = qp("gender").lower()
+    sharing_raw = qp("sharing")
+    min_rent = safe_int(qp("min_rent"))
+    max_rent = safe_int(qp("max_rent"))
+    food_included = qp("food_included")
+    meals_raw = qp("meals")
+    veg = qp("veg")
+    non_veg = qp("non_veg")
+    amenities_raw = qp("amenities")
+    verification_status = qp("verification_status").lower()
+    featured_only = qp("featured") == "1"
+    sort_by = qp("sort") or "relevance"
+    limit = safe_int(qp("limit"), default=50, min_val=1, max_val=100) or 50
+    offset = safe_int(qp("offset"), default=0, min_val=0) or 0
+
+    selected_sharing = [int(x) for x in sharing_raw.split(",") if x.strip().isdigit()] if sharing_raw else []
+    selected_meals = [x.strip().lower() for x in meals_raw.split(",") if x.strip()] if meals_raw else []
+    selected_amenities = [x.strip().lower() for x in amenities_raw.split(",") if x.strip()] if amenities_raw else []
+
+    landmark_info = None
+    if landmark_id:
+        lm_row = conn.execute("SELECT * FROM landmarks WHERE id = ?", (landmark_id,)).fetchone()
+        if lm_row:
+            landmark_info = dict(lm_row)
+
+    sql = "SELECT * FROM pgs WHERE 1=1"
+    args: list[Any] = []
+    if not include_unapproved:
+        sql += " AND approval_status = 'approved'"
+    if city:
+        sql += " AND LOWER(city) = LOWER(?)"
+        args.append(city)
+    if locality:
+        sql += " AND LOWER(locality) = LOWER(?)"
+        args.append(locality)
+    if gender in ("boys", "girls", "unisex"):
+        sql += " AND gender_category = ?"
+        args.append(gender)
+    if verification_status in VERIFICATION_META:
+        sql += " AND verification_status = ?"
+        args.append(verification_status)
+    if featured_only:
+        sql += " AND is_featured = 1"
+
+    rows = conn.execute(sql, args).fetchall()
+    fav_ids = get_favorite_ids(conn, user_id)
+
+    # Landmark name matching for free-text q
+    matched_landmark_from_q = None
+    if q and not landmark_info:
+        lm_matches = conn.execute(
+            "SELECT * FROM landmarks WHERE LOWER(name) LIKE ? LIMIT 1",
+            (f"%{q}%",),
+        ).fetchone()
+        if lm_matches:
+            matched_landmark_from_q = dict(lm_matches)
+
+    effective_lm = landmark_info or matched_landmark_from_q
+
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        item = hydrate_pg(
+            conn,
+            row,
+            landmark_lat=effective_lm["lat"] if effective_lm else None,
+            landmark_lng=effective_lm["lng"] if effective_lm else None,
+            landmark_name=effective_lm["name"] if effective_lm else None,
+            selected_sharing=selected_sharing[0] if len(selected_sharing) == 1 else None,
+            favorite_ids=fav_ids,
+        )
+
+        # Free-text search
+        if q:
+            haystack = " ".join([
+                item["name"],
+                item["city"],
+                item["locality"],
+                item["address"],
+                item["description"],
+                item["gender_category"],
+            ]).lower()
+            near_lm = matched_landmark_from_q is not None and item["distance_km"] is not None and item["distance_km"] <= 8.0
+            if q not in haystack and not near_lm:
+                continue
+
+        # Sharing filter (must offer at least one selected sharing type)
+        if selected_sharing:
+            if not any(s in item["sharing_options"] for s in selected_sharing):
+                continue
+
+        # Rent range filter (matches if ANY room meets criteria, or min_rent matches)
+        room_rents = [int(r["monthly_rent"]) for r in item["rooms"]]
+        if selected_sharing:
+            room_rents = [int(r["monthly_rent"]) for r in item["rooms"] if int(r["sharing_count"]) in selected_sharing]
+        if min_rent is not None:
+            if not any(r >= min_rent for r in room_rents):
+                continue
+        if max_rent is not None:
+            if not any(r <= max_rent for r in room_rents):
+                continue
+
+        # Food filters
+        if food_included == "1" and item["food_included"] != 1:
+            continue
+        if food_included == "0" and item["food_included"] != 0:
+            continue
+        if "breakfast" in selected_meals and not item["meals_breakfast"]:
+            continue
+        if "lunch" in selected_meals and not item["meals_lunch"]:
+            continue
+        if "dinner" in selected_meals and not item["meals_dinner"]:
+            continue
+        if veg == "1" and not item["veg_available"]:
+            continue
+        if non_veg == "1" and not item["non_veg_available"]:
+            continue
+
+        # Amenities filter (ALL selected must be present)
+        if selected_amenities:
+            have = set(item["amenity_slugs"])
+            if not all(a in have for a in selected_amenities):
+                continue
+
+        results.append(item)
+
+    # Sorting (organic — paid/featured never manipulates lowest/highest cost or distance)
+    def est_cost_key(x: dict[str, Any]) -> tuple[int, int]:
+        est = x["pricing"]["estimated_monthly_total"]
+        if est is None:
+            est = x["pricing"]["min_rent"]
+            return (1, est if est is not None else 10**9)
+        return (0, est)
+
+    if sort_by == "lowest_cost":
+        results.sort(key=est_cost_key)
+    elif sort_by == "highest_cost":
+        results.sort(key=lambda x: -(x["pricing"]["estimated_monthly_total"] or x["pricing"]["min_rent"] or 0))
+    elif sort_by == "recently_updated":
+        results.sort(key=lambda x: x["last_updated_at"], reverse=True)
+    elif sort_by == "distance" and effective_lm:
+        results.sort(key=lambda x: x["distance_km"] if x["distance_km"] is not None else 9999)
+    else:
+        # Relevance: verification completeness + transparency + distance (if landmark) + recency
+        ver_rank = {"verified": 3, "owner_provided": 2, "pending": 1, "needs_update": 0}
+        results.sort(
+            key=lambda x: (
+                -(ver_rank.get(x["verification_status"], 0)),
+                -(x["pricing"]["transparency_score"]),
+                (x["distance_km"] if (effective_lm and x["distance_km"] is not None) else 0),
+                0 if x["is_featured"] else 1,
+            )
+        )
+
+    total = len(results)
+    paged = results[offset : offset + limit]
+    meta = {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "active_landmark": {
+            "id": effective_lm["id"],
+            "name": effective_lm["name"],
+            "type": effective_lm["type"],
+            "locality": effective_lm["locality"],
+        } if effective_lm else None,
+        "sort": sort_by,
+        "note": "Organic results: featured labels do not alter pricing, verification, or comparison order.",
+    }
+    return paged, meta
+
+
+def _call_optional_llm(prompt: str, context_json: str) -> str | None:
+    """
+    Optional backend LLM hook (Gemini or OpenAI).
+    Never exposes keys to the frontend and instructs the model to strictly stay grounded in DB data.
+    """
+    system_instruction = (
+        "You are Namma Stay's AI PG Assistant. Use ONLY the provided JSON database context. "
+        "NEVER invent prices, amenities, addresses, availability, reviews, phone numbers, or verification statuses. "
+        "If data is missing or null, state 'Not disclosed'. Clearly mention when listings are demo data. "
+        "Keep answers concise, structured, and helpful."
+    )
+    if GEMINI_API_KEY:
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
+            payload = {
+                "system_instruction": {"parts": [{"text": system_instruction}]},
+                "contents": [{"parts": [{"text": f"DATABASE CONTEXT:\n{context_json}\n\nUSER QUESTION:\n{prompt}"}]}],
+                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 450},
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        except Exception:
+            return None
+    if OPENAI_API_KEY:
+        try:
+            payload = {
+                "model": "gpt-4o-mini",
+                "messages": [
+                    {"role": "system", "content": system_instruction},
+                    {"role": "user", "content": f"DATABASE CONTEXT:\n{context_json}\n\nUSER QUESTION:\n{prompt}"},
+                ],
+                "temperature": 0.2,
+                "max_tokens": 450,
+            }
+            req = urllib.request.Request(
+                "https://api.openai.com/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {OPENAI_API_KEY}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data["choices"][0]["message"]["content"].strip()
+        except Exception:
+            return None
+    return None
+
+
+def run_assistant(
+    conn: sqlite3.Connection,
+    message: str,
+    context_pg_id: int | None = None,
+    compare_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """
+    Database-grounded AI PG Assistant.
+    Works 100% deterministically without an API key; optionally polishes with Gemini/OpenAI if configured.
+    """
+    msg = (message or "").strip()
+    low = msg.lower()
+    compare_ids = [int(i) for i in (compare_ids or []) if str(i).isdigit()][:4]
+
+    localities = [r["name"] for r in conn.execute("SELECT name FROM localities").fetchall()]
+    all_amenities = conn.execute("SELECT slug, label FROM amenities WHERE active = 1").fetchall()
+    landmarks = [dict(r) for r in conn.execute("SELECT id, name, type, locality, lat, lng FROM landmarks").fetchall()]
+
+    # Helper to format PG summary honestly
+    def summarize_pg(pg: dict[str, Any]) -> str:
+        pr = pg["pricing"]
+        rent_txt = f"₹{pr['min_rent']:,}/mo" if pr["min_rent"] is not None else "Not disclosed"
+        if pr["estimated_monthly_total"] is not None:
+            tot_txt = f"₹{pr['estimated_monthly_total']:,}/mo" + (" (partial — excludes metered/undisclosed)" if pr["is_partial"] else " (est. all-in)")
+        else:
+            tot_txt = "Not disclosed (insufficient cost data)"
+        ver = VERIFICATION_META.get(pg["verification_status"], {}).get("label", pg["verification_status"])
+        demo_tag = " [DEMO]" if pg["is_demo"] else ""
+        return f"• **{pg['name']}**{demo_tag} ({pg['locality']}, {pg['gender_category'].title()}) — Rent from {rent_txt}, Est. total: {tot_txt}. Status: {ver}."
+
+    # 1. Explain how Namma Stay works
+    if any(k in low for k in ("how does namma stay", "how it works", "booking", "payment", "what is namma stay", "commission")):
+        reply = (
+            "Namma Stay is a **PG discovery, comparison, and accommodation information platform** — not a booking platform.\n\n"
+            "Your journey stays simple:\n"
+            "1. **Search** by city, locality, college, office, or metro station.\n"
+            "2. **Explore** full PG details, rooms, food, rules, and transparent monthly costs inside Namma Stay.\n"
+            "3. **Compare** up to 4 PGs side by side with organic, unbiased highlights.\n"
+            "4. **Decide & Contact** the owner directly (no booking fees or payment processing here).\n\n"
+            "Guest browsing works without login — you only need an account to save favourites, submit reviews, or manage listings."
+        )
+        return {
+            "reply": reply,
+            "mode": "grounded_db",
+            "recommended_pgs": [],
+            "suggested_filters": {},
+            "quick_replies": ["Show PGs under ₹10,000", "Compare girls PGs with food", "PGs near Indiranagar Metro"],
+            "grounded_sources": ["Namma Stay Platform Guide"],
+        }
+
+    # 2. Compare selected PGs
+    if "compare" in low and len(compare_ids) >= 2:
+        placeholders = ",".join("?" for _ in compare_ids)
+        rows = conn.execute(f"SELECT * FROM pgs WHERE approval_status='approved' AND id IN ({placeholders})", compare_ids).fetchall()
+        pgs = [hydrate_pg(conn, r) for r in rows]
+        if len(pgs) >= 2:
+            lines = ["Here is a side-by-side summary from our live database:\n"]
+            for p in pgs:
+                pr = p["pricing"]
+                dep = f"₹{pr['security_deposit']:,}" if pr["security_deposit"] is not None else "Not disclosed"
+                food = "Included" if p["food_included"] == 1 else (f"₹{p['food_charge_monthly']:,}/mo extra" if p["food_charge_monthly"] else "Not disclosed")
+                missing = ", ".join(pr["missing_items"] + pr["metered_items"]) or "None"
+                lines.append(
+                    f"• **{p['name']}** ({p['locality']})\n"
+                    f"  - Base rent from: {'₹' + format(pr['min_rent'], ',') if pr['min_rent'] is not None else 'Not disclosed'}\n"
+                    f"  - Est. monthly total: {'₹' + format(pr['estimated_monthly_total'], ',') + (' (partial)' if pr['is_partial'] else '') if pr['estimated_monthly_total'] is not None else 'Not disclosed'}\n"
+                    f"  - Security deposit: {dep} | Food: {food}\n"
+                    f"  - Missing/metered info: {missing}\n"
+                    f"  - Status: {VERIFICATION_META[p['verification_status']]['label']}"
+                )
+            lines.append("\nOpen the **Compare** page to inspect every room type, amenity, and distance side by side.")
+            return {
+                "reply": "\n".join(lines),
+                "mode": "grounded_db",
+                "recommended_pgs": pgs,
+                "suggested_filters": {},
+                "quick_replies": ["Which has lowest deposit?", "Open Compare view"],
+                "grounded_sources": [p["name"] for p in pgs],
+            }
+
+    # 3. Context-specific PG question
+    if context_pg_id and any(k in low for k in ("this pg", "this listing", "price", "cost", "rent", "deposit", "food", "meal", "rule", "curfew", "visitor", "amenity", "amenities", "wifi", "ac", "laundry", "verify", "verified", "address", "contact", "hidden", "electricity", "maintenance")):
+        row = conn.execute("SELECT * FROM pgs WHERE id = ? AND approval_status='approved'", (context_pg_id,)).fetchone()
+        if row:
+            pg = hydrate_pg(conn, row, include_details=True)
+            pr = pg["pricing"]
+            lines = [f"**{pg['name']}** ({pg['locality']}){' [DEMO DATA]' if pg['is_demo'] else ''}\n"]
+            if any(k in low for k in ("price", "cost", "rent", "deposit", "hidden", "electricity", "maintenance", "laundry")):
+                lines.append("**Transparent Monthly Breakdown:**")
+                for b in pr["breakdown"]:
+                    lines.append(f"- {b['label']}: **{b['display']}**")
+                if pr["estimated_monthly_total"] is not None:
+                    tag = " (partial — excludes metered/undisclosed items)" if pr["is_partial"] else " (all mandatory recurring disclosed)"
+                    lines.append(f"\n**Estimated total monthly:** ₹{pr['estimated_monthly_total']:,}/mo{tag}")
+                else:
+                    lines.append("\n**Estimated total monthly:** Not disclosed (missing key cost fields)")
+                lines.append(f"**Security deposit:** {'₹' + format(pr['security_deposit'], ',') if pr['security_deposit'] is not None else 'Not disclosed'}")
+                lines.append(f"**One-time charges:** {'₹' + format(pr['one_time_charges'], ',') if pr['one_time_charges'] is not None else 'Not disclosed'}")
+                if pr["optional_charges_note"]:
+                    lines.append(f"**Optional charges:** {pr['optional_charges_note']}")
+            elif any(k in low for k in ("food", "meal", "veg")):
+                status = "Included in rent" if pg["food_included"] == 1 else ("Charged separately / optional" if pg["food_included"] == 0 else "Not disclosed")
+                meals = [m for m, ok in [("Breakfast", pg["meals_breakfast"]), ("Lunch", pg["meals_lunch"]), ("Dinner", pg["meals_dinner"])] if ok]
+                diet = [d for d, ok in [("Vegetarian", pg["veg_available"]), ("Non-veg", pg["non_veg_available"])] if ok]
+                lines.append(f"- Food plan: **{status}**")
+                lines.append(f"- Meals disclosed: {', '.join(meals) if meals else 'Not disclosed'}")
+                lines.append(f"- Diet options: {', '.join(diet) if diet else 'Not disclosed'}")
+                if pg["food_notes"]:
+                    lines.append(f"- Notes: {pg['food_notes']}")
+            elif any(k in low for k in ("rule", "curfew", "visitor", "refund", "notice")):
+                lines.append(f"- Curfew: {pg['curfew_policy'] or 'Not disclosed'}")
+                lines.append(f"- Visitor policy: {pg['visitor_policy'] or 'Not disclosed'}")
+                lines.append(f"- Cancellation/refund: {pg['refund_policy'] or 'Not disclosed'}")
+                lines.append(f"- Other rules: {pg['rules_text'] or 'Not disclosed'}")
+            elif any(k in low for k in ("verify", "verified", "trust", "contact", "phone", "address")):
+                lines.append(f"- Status: **{VERIFICATION_META[pg['verification_status']]['label']}**")
+                lines.append(f"- Notes: {pg['verification_notes'] or 'Not disclosed'}")
+                lines.append(f"- Last updated: {pg['last_updated_at'][:10]}")
+                lines.append(f"- Address: {pg['address']}")
+                if not pg["contact_available"]:
+                    lines.append("- Contact: **Not disclosed** (demo listing — real owner phone numbers are never fabricated).")
+            else:
+                am_labels = [a["label"] for a in pg["amenities"]]
+                lines.append(f"- Amenities listed ({len(am_labels)}): {', '.join(am_labels) if am_labels else 'Not disclosed'}")
+                lines.append(f"- Furnishing: {pg['furnishing'] or 'Not disclosed'}")
+                lines.append(f"- Rooms: " + "; ".join(f"{r['room_type']} (₹{r['monthly_rent']:,}/mo)" for r in pg["rooms"]))
+
+            base_reply = "\n".join(lines)
+            llm_reply = _call_optional_llm(msg, json.dumps(pg, default=str))
+            return {
+                "reply": llm_reply or base_reply,
+                "mode": "llm_grounded" if llm_reply else "grounded_db",
+                "recommended_pgs": [pg],
+                "suggested_filters": {},
+                "quick_replies": ["Explain this PG's pricing", "What are the food details?", "Curfew & rules"],
+                "grounded_sources": [pg["name"]],
+            }
+
+    # 4. Extract structured filters from natural language query
+    suggested_filters: dict[str, Any] = {}
+    params: dict[str, list[str]] = {}
+
+    if any(w in low for w in ("girl", "women", "female", "ladies")):
+        suggested_filters["gender"] = "girls"
+        params["gender"] = ["girls"]
+    elif any(w in low for w in ("boy", "men", "male", "gents")):
+        suggested_filters["gender"] = "boys"
+        params["gender"] = ["boys"]
+    elif any(w in low for w in ("unisex", "co-living", "coliving", "co living", "mixed")):
+        suggested_filters["gender"] = "unisex"
+        params["gender"] = ["unisex"]
+
+    # Budget parsing (e.g. under 10000, below 12k, max 9,500)
+    budget_match = re.search(r"(?:under|below|max|within|budget|upto|up to|<=?)\s*(?:rs\.?|₹|inr)?\s*(\d[\d,]*)\s*(k)?", low)
+    if not budget_match:
+        budget_match = re.search(r"(?:₹|rs\.?)\s*(\d[\d,]*)\s*(k)?", low)
+    if budget_match:
+        val = int(budget_match.group(1).replace(",", ""))
+        if budget_match.group(2) == "k" or val < 100:
+            val *= 1000
+        suggested_filters["max_rent"] = str(val)
+        params["max_rent"] = [str(val)]
+
+    # Sharing
+    if any(w in low for w in ("single", "private", "1 sharing", "one sharing")):
+        suggested_filters["sharing"] = "1"
+        params["sharing"] = ["1"]
+    elif any(w in low for w in ("double", "twin", "2 sharing", "two sharing")):
+        suggested_filters["sharing"] = "2"
+        params["sharing"] = ["2"]
+    elif any(w in low for w in ("triple", "3 sharing", "three sharing")):
+        suggested_filters["sharing"] = "3"
+        params["sharing"] = ["3"]
+    elif any(w in low for w in ("four", "4 sharing")):
+        suggested_filters["sharing"] = "4"
+        params["sharing"] = ["4"]
+
+    # Food
+    if any(w in low for w in ("with food", "food included", "meals included", "including food")):
+        suggested_filters["food_included"] = "1"
+        params["food_included"] = ["1"]
+    if re.search(r"\bveg\b|vegetarian", low) and "non-veg" not in low and "non veg" not in low:
+        suggested_filters["veg"] = "1"
+        params["veg"] = ["1"]
+
+    # Locality
+    for loc in localities:
+        if loc.lower() in low:
+            suggested_filters["locality"] = loc
+            params["locality"] = [loc]
+            break
+
+    # Landmark
+    for lm in landmarks:
+        tokens = [t for t in re.split(r"[^a-z0-9]+", lm["name"].lower()) if len(t) >= 4]
+        if any(t in low for t in ("metro", "college", "university", "tech park", "itpl", "manyata", "christ", "infosys", "iiit", "hospital")):
+            if lm["name"].lower() in low or (lm["type"] == "metro" and lm["locality"].lower() in low) or any(tok in low for tok in tokens if tok in ("manyata", "itpl", "christ", "infosys", "iiit", "rmz", "ecoworld")):
+                suggested_filters["landmark_id"] = str(lm["id"])
+                params["landmark_id"] = [str(lm["id"])]
+                params["sort"] = ["distance"]
+                break
+
+    # Amenities
+    am_hits = []
+    for a in all_amenities:
+        slug = a["slug"]
+        lbl = a["label"].lower()
+        if lbl in low or (slug == "wifi" and "wifi" in low) or (slug == "ac" and re.search(r"\bac\b", low)):
+            am_hits.append(slug)
+    if am_hits:
+        suggested_filters["amenities"] = ",".join(am_hits)
+        params["amenities"] = [",".join(am_hits)]
+
+    if "cheap" in low or "lowest" in low or "budget" in low or "affordable" in low:
+        params.setdefault("sort", ["lowest_cost"])
+        suggested_filters.setdefault("sort", "lowest_cost")
+
+    # Query DB
+    pgs, meta = query_pgs(conn, params)
+    top_pgs = pgs[:4]
+
+    if not params:
+        # Friendly intro with honest DB summary
+        total_approved = conn.execute("SELECT COUNT(*) FROM pgs WHERE approval_status='approved'").fetchone()[0]
+        reply = (
+            f"Hi! I'm **Namma Stay Assistant**. I answer strictly from our live database ({total_approved} active demo listings across Bengaluru).\n\n"
+            "Try asking me:\n"
+            "• \"Show girls PG with food under ₹12,000\"\n"
+            "• \"PGs near Manyata Tech Park\"\n"
+            "• \"Budget double sharing with Wi-Fi and washing machine\"\n"
+            "• \"How does Namma Stay transparent pricing work?\"\n\n"
+            "Tip: Open any PG details page or add PGs to Compare and ask me to explain the cost breakdown!"
+        )
+        return {
+            "reply": reply,
+            "mode": "grounded_db",
+            "recommended_pgs": [],
+            "suggested_filters": {},
+            "quick_replies": ["Girls PG with food", "Boys PG under ₹10,000", "PGs near ITPL", "How Namma Stay works"],
+            "grounded_sources": ["Database summary"],
+        }
+
+    if not top_pgs:
+        reply = (
+            "I couldn't find a listing in our current database matching **all** of those criteria.\n\n"
+            "Note: I never invent listings or availability. Try relaxing your budget, removing one amenity filter, or broadening the locality."
+        )
+        return {
+            "reply": reply,
+            "mode": "grounded_db",
+            "recommended_pgs": [],
+            "suggested_filters": suggested_filters,
+            "quick_replies": ["Show all PGs", "PGs under ₹12,000", "Co-living options"],
+            "grounded_sources": ["SQLite live query (0 matches)"],
+        }
+
+    lines = [f"Found **{len(pgs)} matching listing(s)** in our database (showing top {len(top_pgs)}):\n"]
+    for p in top_pgs:
+        line = summarize_pg(p)
+        if p.get("distance_km") is not None and meta.get("active_landmark"):
+            line += f" (~{p['distance_km']} km straight-line est. from {meta['active_landmark']['name']})"
+        lines.append(line)
+    lines.append("\n*All figures come directly from stored listings. Undisclosed costs are flagged explicitly — never guessed.*")
+
+    base_reply = "\n".join(lines)
+    llm_reply = _call_optional_llm(msg, json.dumps([
+        {
+            "name": p["name"],
+            "locality": p["locality"],
+            "gender": p["gender_category"],
+            "min_rent": p["pricing"]["min_rent"],
+            "estimated_monthly_total": p["pricing"]["estimated_monthly_total"],
+            "is_partial": p["pricing"]["is_partial"],
+            "missing_items": p["pricing"]["missing_items"],
+            "verification_status": p["verification_status"],
+            "is_demo": p["is_demo"],
+            "distance_km": p["distance_km"],
+        }
+        for p in top_pgs
+    ]))
+    return {
+        "reply": llm_reply or base_reply,
+        "mode": "llm_grounded" if llm_reply else "grounded_db",
+        "recommended_pgs": top_pgs,
+        "suggested_filters": suggested_filters,
+        "quick_replies": ["Compare these", "Lowest monthly cost", "Show girls PGs", "How Namma Stay works"],
+        "grounded_sources": [p["name"] for p in top_pgs],
+    }
+
+
+def _validate_and_save_pg_payload(
+    conn: sqlite3.Connection,
+    data: dict[str, Any],
+    owner_id: int,
+    existing_pg_id: int | None = None,
+) -> tuple[int | None, str | None]:
+    name = (data.get("name") or "").strip()
+    city = (data.get("city") or "Bengaluru").strip()
+    locality = (data.get("locality") or "").strip()
+    address = (data.get("address") or "").strip()
+    description = (data.get("description") or "").strip()
+    gender = (data.get("gender_category") or "").strip().lower()
+
+    if len(name) < 3:
+        return None, "PG name must be at least 3 characters."
+    if not locality:
+        return None, "Locality is required."
+    if len(address) < 5:
+        return None, "Complete address is required."
+    if gender not in ("boys", "girls", "unisex"):
+        return None, "Gender category must be boys, girls, or unisex."
+
+    rooms = data.get("rooms") or []
+    if not isinstance(rooms, list) or len(rooms) == 0:
+        return None, "Add at least one room option with monthly rent."
+
+    parsed_rooms = []
+    for r in rooms:
+        rent = safe_int(r.get("monthly_rent"), min_val=500, max_val=200000)
+        sharing = safe_int(r.get("sharing_count"), min_val=1, max_val=6)
+        if not rent or not sharing:
+            return None, "Each room option requires a valid sharing count (1-6) and monthly rent."
+        ac = r.get("ac_type") if r.get("ac_type") in ("ac", "non_ac", "both") else "non_ac"
+        bath = r.get("bathroom_type") if r.get("bathroom_type") in ("attached", "common", "both") else "common"
+        parsed_rooms.append({
+            "room_type": (r.get("room_type") or f"{sharing}-Sharing ({ac.upper()})").strip(),
+            "sharing_count": sharing,
+            "ac_type": ac,
+            "bathroom_type": bath,
+            "monthly_rent": rent,
+            "total_beds": safe_int(r.get("total_beds"), min_val=0, max_val=500),
+            "available_beds": safe_int(r.get("available_beds"), min_val=0, max_val=500),
+            "availability_status": (r.get("availability_status") or "Owner-reported").strip()[:60],
+        })
+
+    # Optional coordinates fallback to locality center
+    lat = safe_float(data.get("lat"), min_val=-90, max_val=90)
+    lng = safe_float(data.get("lng"), min_val=-180, max_val=180)
+    if lat is None or lng is None:
+        loc_row = conn.execute("SELECT lat, lng FROM localities WHERE LOWER(name)=LOWER(?) LIMIT 1", (locality,)).fetchone()
+        lat = loc_row["lat"] if loc_row else 12.9716
+        lng = loc_row["lng"] if loc_row else 77.5946
+
+    elec_type = data.get("electricity_charge_type") if data.get("electricity_charge_type") in ("included", "fixed", "metered", "not_disclosed") else "not_disclosed"
+    food_inc_raw = data.get("food_included")
+    food_inc = 1 if food_inc_raw in (1, True, "1", "true") else (0 if food_inc_raw in (0, False, "0", "false") else None)
+
+    contact_phone = (data.get("contact_phone") or "").strip() or None
+    contact_whatsapp = (data.get("contact_whatsapp") or "").strip() or None
+    contact_email = (data.get("contact_email") or "").strip() or None
+    official_website = (data.get("official_website") or "").strip() or None
+    if official_website and not is_valid_url(official_website):
+        return None, "Official website URL must start with http:// or https://."
+    if contact_email and not EMAIL_RE.match(contact_email):
+        return None, "Contact email format is invalid."
+
+    images = [str(u).strip() for u in (data.get("images") or []) if str(u).strip().startswith(("/images/", "/uploads/", "https://", "http://"))]
+    if not images:
+        images = ["/images/pg-building-exterior.jpg"]
+
+    now = utc_now_iso()
+    if existing_pg_id is None:
+        base_slug = slugify(f"{name}-{locality}")
+        slug = base_slug
+        n = 1
+        while conn.execute("SELECT 1 FROM pgs WHERE slug = ?", (slug,)).fetchone():
+            n += 1
+            slug = f"{base_slug}-{n}"
+        cur = conn.execute(
+            """
+            INSERT INTO pgs (
+                slug, owner_id, name, city, locality, address, lat, lng, description,
+                gender_category, food_included, food_notes,
+                meals_breakfast, meals_lunch, meals_dinner, veg_available, non_veg_available,
+                food_charge_monthly, electricity_charge_type, electricity_charge_monthly,
+                maintenance_monthly, laundry_monthly, other_recurring_label, other_recurring_monthly,
+                security_deposit, one_time_charges, one_time_charges_note, optional_charges_note,
+                furnishing, curfew_policy, visitor_policy, refund_policy, rules_text,
+                contact_phone, contact_whatsapp, contact_email, official_website,
+                is_demo, is_featured, featured_label, verification_status, verification_notes,
+                approval_status, verified_at, images_json, last_updated_at, created_at
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                0, 0, NULL, 'pending', 'Submitted by owner — awaiting admin review before verification.',
+                'pending', NULL, ?, ?, ?
+            )
+            """,
+            (
+                slug, owner_id, name, city, locality, address, lat, lng, description or "Owner-submitted PG listing.",
+                gender, food_inc, (data.get("food_notes") or "").strip() or None,
+                1 if data.get("meals_breakfast") else 0,
+                1 if data.get("meals_lunch") else 0,
+                1 if data.get("meals_dinner") else 0,
+                1 if data.get("veg_available") else 0,
+                1 if data.get("non_veg_available") else 0,
+                safe_int(data.get("food_charge_monthly"), min_val=0),
+                elec_type,
+                safe_int(data.get("electricity_charge_monthly"), min_val=0),
+                safe_int(data.get("maintenance_monthly"), min_val=0),
+                safe_int(data.get("laundry_monthly"), min_val=0),
+                (data.get("other_recurring_label") or "").strip() or None,
+                safe_int(data.get("other_recurring_monthly"), min_val=0),
+                safe_int(data.get("security_deposit"), min_val=0),
+                safe_int(data.get("one_time_charges"), min_val=0),
+                (data.get("one_time_charges_note") or "").strip() or None,
+                (data.get("optional_charges_note") or "").strip() or None,
+                (data.get("furnishing") or "").strip() or None,
+                (data.get("curfew_policy") or "").strip() or None,
+                (data.get("visitor_policy") or "").strip() or None,
+                (data.get("refund_policy") or "").strip() or None,
+                (data.get("rules_text") or "").strip() or None,
+                contact_phone, contact_whatsapp, contact_email, official_website,
+                json.dumps(images), now, now,
+            ),
+        )
+        pg_id = cur.lastrowid
+    else:
+        pg_id = existing_pg_id
+        conn.execute(
+            """
+            UPDATE pgs SET
+                name = ?, city = ?, locality = ?, address = ?, lat = ?, lng = ?, description = ?,
+                gender_category = ?, food_included = ?, food_notes = ?,
+                meals_breakfast = ?, meals_lunch = ?, meals_dinner = ?, veg_available = ?, non_veg_available = ?,
+                food_charge_monthly = ?, electricity_charge_type = ?, electricity_charge_monthly = ?,
+                maintenance_monthly = ?, laundry_monthly = ?, other_recurring_label = ?, other_recurring_monthly = ?,
+                security_deposit = ?, one_time_charges = ?, one_time_charges_note = ?, optional_charges_note = ?,
+                furnishing = ?, curfew_policy = ?, visitor_policy = ?, refund_policy = ?, rules_text = ?,
+                contact_phone = ?, contact_whatsapp = ?, contact_email = ?, official_website = ?,
+                verification_status = 'pending', verification_notes = 'Listing updated by owner — awaiting re-verification.',
+                images_json = ?, last_updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                name, city, locality, address, lat, lng, description or "Owner-submitted PG listing.",
+                gender, food_inc, (data.get("food_notes") or "").strip() or None,
+                1 if data.get("meals_breakfast") else 0,
+                1 if data.get("meals_lunch") else 0,
+                1 if data.get("meals_dinner") else 0,
+                1 if data.get("veg_available") else 0,
+                1 if data.get("non_veg_available") else 0,
+                safe_int(data.get("food_charge_monthly"), min_val=0),
+                elec_type,
+                safe_int(data.get("electricity_charge_monthly"), min_val=0),
+                safe_int(data.get("maintenance_monthly"), min_val=0),
+                safe_int(data.get("laundry_monthly"), min_val=0),
+                (data.get("other_recurring_label") or "").strip() or None,
+                safe_int(data.get("other_recurring_monthly"), min_val=0),
+                safe_int(data.get("security_deposit"), min_val=0),
+                safe_int(data.get("one_time_charges"), min_val=0),
+                (data.get("one_time_charges_note") or "").strip() or None,
+                (data.get("optional_charges_note") or "").strip() or None,
+                (data.get("furnishing") or "").strip() or None,
+                (data.get("curfew_policy") or "").strip() or None,
+                (data.get("visitor_policy") or "").strip() or None,
+                (data.get("refund_policy") or "").strip() or None,
+                (data.get("rules_text") or "").strip() or None,
+                contact_phone, contact_whatsapp, contact_email, official_website,
+                json.dumps(images), now, pg_id,
+            ),
+        )
+        conn.execute("DELETE FROM pg_rooms WHERE pg_id = ?", (pg_id,))
+        conn.execute("DELETE FROM pg_amenities WHERE pg_id = ?", (pg_id,))
+
+    for r in parsed_rooms:
+        conn.execute(
+            """
+            INSERT INTO pg_rooms (pg_id, room_type, sharing_count, ac_type, bathroom_type, monthly_rent, total_beds, available_beds, availability_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (pg_id, r["room_type"], r["sharing_count"], r["ac_type"], r["bathroom_type"], r["monthly_rent"], r["total_beds"], r["available_beds"], r["availability_status"]),
+        )
+
+    valid_slugs = {row["slug"] for row in conn.execute("SELECT slug FROM amenities WHERE active = 1").fetchall()}
+    for slug in (data.get("amenities") or []):
+        if slug in valid_slugs:
+            conn.execute("INSERT OR IGNORE INTO pg_amenities (pg_id, amenity_slug) VALUES (?, ?)", (pg_id, slug))
+
+    conn.commit()
+    return pg_id, None
+
+
+class NammaStayHandler(BaseHTTPRequestHandler):
+    server_version = "NammaStay/1.0"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        if os.environ.get("QUIET_LOGS") != "1":
+            sys.stderr.write(f"[NammaStay] {self.address_string()} - {fmt % args}\n")
+
+    def _set_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+
+    def send_json(self, payload: Any, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self._set_security_headers()
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or "0")
+        if length <= 0 or length > 8 * 1024 * 1024:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (ValueError, UnicodeDecodeError):
+            return {}
+
+    def _session_cookie_header(self, raw_token: str | None) -> str:
+        c = http.cookies.SimpleCookie()
+        if raw_token:
+            c[SESSION_COOKIE_NAME] = raw_token
+            c[SESSION_COOKIE_NAME]["path"] = "/"
+            c[SESSION_COOKIE_NAME]["httponly"] = True
+            c[SESSION_COOKIE_NAME]["samesite"] = "Lax"
+            c[SESSION_COOKIE_NAME]["max-age"] = SESSION_TTL_DAYS * 86400
+        else:
+            c[SESSION_COOKIE_NAME] = ""
+            c[SESSION_COOKIE_NAME]["path"] = "/"
+            c[SESSION_COOKIE_NAME]["httponly"] = True
+            c[SESSION_COOKIE_NAME]["samesite"] = "Lax"
+            c[SESSION_COOKIE_NAME]["max-age"] = 0
+        return c[SESSION_COOKIE_NAME].OutputString()
+
+    def get_current_user(self, conn: sqlite3.Connection) -> dict[str, Any] | None:
+        raw_token = None
+        auth_header = self.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            raw_token = auth_header[7:].strip()
+        if not raw_token:
+            cookie_hdr = self.headers.get("Cookie", "")
+            if cookie_hdr:
+                c = http.cookies.SimpleCookie()
+                try:
+                    c.load(cookie_hdr)
+                    if SESSION_COOKIE_NAME in c:
+                        raw_token = c[SESSION_COOKIE_NAME].value
+                except http.cookies.CookieError:
+                    raw_token = None
+        if not raw_token:
+            return None
+        row = conn.execute(
+            """
+            SELECT u.* FROM sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ? AND s.expires_at > ? AND u.status != 'suspended'
+            """,
+            (hash_token(raw_token), utc_now_iso()),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def require_auth(self, conn: sqlite3.Connection, roles: tuple[str, ...] | None = None) -> dict[str, Any] | None:
+        user = self.get_current_user(conn)
+        if not user:
+            self.send_json({"error": "Authentication required. Please log in to continue."}, 401)
+            return None
+        if roles and user["role"] not in roles:
+            self.send_json({"error": "You do not have permission to perform this action."}, 403)
+            return None
+        return user
+
+    def serve_static(self, rel_path: str) -> None:
+        clean = rel_path.lstrip("/").split("?")[0]
+        if not clean:
+            clean = "index.html"
+        target = (PUBLIC_DIR / clean).resolve()
+        try:
+            target.relative_to(PUBLIC_DIR.resolve())
+        except ValueError:
+            self.send_json({"error": "Forbidden"}, 403)
+            return
+
+        if not target.exists() or target.is_dir():
+            # SPA fallback for client routes (avoid falling back missing assets)
+            if Path(clean).suffix and clean != "index.html":
+                self.send_json({"error": "Not found"}, 404)
+                return
+            target = PUBLIC_DIR / "index.html"
+
+        mime, _ = mimetypes.guess_type(str(target))
+        if not mime:
+            mime = "application/octet-stream"
+        data = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", f"{mime}; charset=utf-8" if mime.startswith(("text/", "application/javascript")) else mime)
+        self.send_header("Content-Length", str(len(data)))
+        if target.suffix in (".jpg", ".jpeg", ".png", ".webp", ".svg", ".ico"):
+            self.send_header("Cache-Control", "public, max-age=86400")
+        else:
+            self.send_header("Cache-Control", "no-cache")
+        self._set_security_headers()
+        self.end_headers()
+        self.wfile.write(data)
+
+    # ---------------- HTTP METHODS ----------------
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        params = urllib.parse.parse_qs(parsed.query)
+
+        if not path.startswith("/api/"):
+            self.serve_static(path)
+            return
+
+        ensure_db_ready()
+        conn = get_connection()
+        try:
+            self._handle_get_api(conn, path, params)
+        except Exception as exc:
+            self.send_json({"error": f"Server error: {exc}"}, 500)
+        finally:
+            conn.close()
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/")
+        if not path.startswith("/api/"):
+            self.send_json({"error": "Not found"}, 404)
+            return
+        ensure_db_ready()
+        conn = get_connection()
+        try:
+            self._handle_post_api(conn, path)
+        except Exception as exc:
+            self.send_json({"error": f"Server error: {exc}"}, 500)
+        finally:
+            conn.close()
+
+    def do_PUT(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/")
+        ensure_db_ready()
+        conn = get_connection()
+        try:
+            self._handle_put_api(conn, path)
+        except Exception as exc:
+            self.send_json({"error": f"Server error: {exc}"}, 500)
+        finally:
+            conn.close()
+
+    def do_PATCH(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/")
+        ensure_db_ready()
+        conn = get_connection()
+        try:
+            self._handle_patch_api(conn, path)
+        except Exception as exc:
+            self.send_json({"error": f"Server error: {exc}"}, 500)
+        finally:
+            conn.close()
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/")
+        ensure_db_ready()
+        conn = get_connection()
+        try:
+            self._handle_delete_api(conn, path)
+        except Exception as exc:
+            self.send_json({"error": f"Server error: {exc}"}, 500)
+        finally:
+            conn.close()
+
+    # ---------------- GET API ----------------
+
+    def _handle_get_api(self, conn: sqlite3.Connection, path: str, params: dict[str, list[str]]) -> None:
+        user = self.get_current_user(conn)
+        uid = user["id"] if user else None
+
+        if path == "/api/health":
+            return self.send_json({
+                "status": "ok",
+                "app": "Namma Stay",
+                "demo_mode": DEMO_MODE,
+                "integrations": {
+                    "google_oauth": bool(GOOGLE_CLIENT_ID),
+                    "sms_otp_gateway": bool(SMS_API_KEY),
+                    "smtp_email": bool(SMTP_HOST),
+                    "llm_api": bool(GEMINI_API_KEY or OPENAI_API_KEY),
+                },
+            })
+
+        if path == "/api/meta":
+            localities = [dict(r) for r in conn.execute("SELECT * FROM localities ORDER BY name ASC").fetchall()]
+            for l in localities:
+                l["is_demo"] = bool(l["is_demo"])
+                cnt = conn.execute("SELECT COUNT(*) FROM pgs WHERE approval_status='approved' AND LOWER(locality)=LOWER(?)", (l["name"],)).fetchone()[0]
+                l["listing_count"] = cnt
+            landmarks = [dict(r) for r in conn.execute("SELECT * FROM landmarks ORDER BY type, name").fetchall()]
+            for lm in landmarks:
+                lm["is_demo"] = bool(lm["is_demo"])
+            amenities = [dict(r) for r in conn.execute("SELECT * FROM amenities WHERE active = 1 ORDER BY category, label").fetchall()]
+            cities = [r[0] for r in conn.execute("SELECT DISTINCT city FROM localities ORDER BY city").fetchall()]
+            return self.send_json({
+                "cities": cities or ["Bengaluru"],
+                "localities": localities,
+                "landmarks": landmarks,
+                "amenities": amenities,
+                "verification_meta": VERIFICATION_META,
+                "demo_mode": DEMO_MODE,
+                "google_oauth_enabled": bool(GOOGLE_CLIENT_ID),
+                "sms_gateway_enabled": bool(SMS_API_KEY),
+                "llm_enabled": bool(GEMINI_API_KEY or OPENAI_API_KEY),
+            })
+
+        if path == "/api/pgs":
+            items, meta = query_pgs(conn, params, user_id=uid)
+            return self.send_json({"items": items, "meta": meta})
+
+        if path == "/api/compare":
+            raw_ids = (params.get("ids", [""])[0] or "").split(",")
+            ids = [int(x) for x in raw_ids if x.strip().isdigit()][:4]
+            if not ids:
+                return self.send_json({"items": [], "landmark": None, "highlights": {}})
+            landmark_id = safe_int(params.get("landmark_id", [""])[0])
+            lm = None
+            if landmark_id:
+                row = conn.execute("SELECT * FROM landmarks WHERE id = ?", (landmark_id,)).fetchone()
+                lm = dict(row) if row else None
+            fav_ids = get_favorite_ids(conn, uid)
+            items = []
+            for pid in ids:
+                row = conn.execute("SELECT * FROM pgs WHERE id = ? AND approval_status = 'approved'", (pid,)).fetchone()
+                if row:
+                    items.append(
+                        hydrate_pg(
+                            conn,
+                            row,
+                            landmark_lat=lm["lat"] if lm else None,
+                            landmark_lng=lm["lng"] if lm else None,
+                            landmark_name=lm["name"] if lm else None,
+                            favorite_ids=fav_ids,
+                        )
+                    )
+            est_vals = [(p["id"], p["pricing"]["estimated_monthly_total"]) for p in items if p["pricing"]["estimated_monthly_total"] is not None]
+            rent_vals = [(p["id"], p["pricing"]["min_rent"]) for p in items if p["pricing"]["min_rent"] is not None]
+            dep_vals = [(p["id"], p["pricing"]["security_deposit"]) for p in items if p["pricing"]["security_deposit"] is not None]
+            dist_vals = [(p["id"], p["distance_km"]) for p in items if p["distance_km"] is not None]
+            return self.send_json({
+                "items": items,
+                "landmark": lm,
+                "highlights": {
+                    "lowest_estimated_total_id": min(est_vals, key=lambda x: x[1])[0] if est_vals else None,
+                    "lowest_rent_id": min(rent_vals, key=lambda x: x[1])[0] if rent_vals else None,
+                    "lowest_deposit_id": min(dep_vals, key=lambda x: x[1])[0] if dep_vals else None,
+                    "nearest_id": min(dist_vals, key=lambda x: x[1])[0] if dist_vals else None,
+                },
+                "note": "Comparisons are strictly organic. Featured or paid placements never affect comparison rankings.",
+            })
+
+        m = re.fullmatch(r"/api/pgs/([a-zA-Z0-9\-_]+)", path)
+        if m:
+            ident = m.group(1)
+            row = conn.execute(
+                "SELECT * FROM pgs WHERE id = ?" if ident.isdigit() else "SELECT * FROM pgs WHERE slug = ?",
+                (int(ident) if ident.isdigit() else ident,),
+            ).fetchone()
+            if not row:
+                return self.send_json({"error": "PG listing not found."}, 404)
+            # Only approved listings visible to guests; owners/admins can preview their own pending listing
+            if row["approval_status"] != "approved":
+                if not user or (user["role"] != "admin" and row["owner_id"] != user["id"]):
+                    return self.send_json({"error": "Listing is awaiting approval."}, 404)
+            fav_ids = get_favorite_ids(conn, uid)
+            pg = hydrate_pg(conn, row, include_details=True, favorite_ids=fav_ids)
+            return self.send_json({"item": pg})
+
+        if path == "/api/auth/me":
+            return self.send_json({"user": user_public(user) if user else None})
+
+        if path == "/api/favorites":
+            u = self.require_auth(conn)
+            if not u:
+                return
+            rows = conn.execute(
+                """
+                SELECT p.* FROM favorites f
+                JOIN pgs p ON p.id = f.pg_id
+                WHERE f.user_id = ? AND p.approval_status = 'approved'
+                ORDER BY f.created_at DESC
+                """,
+                (u["id"],),
+            ).fetchall()
+            fav_ids = {int(r["id"]) for r in rows}
+            items = [hydrate_pg(conn, r, favorite_ids=fav_ids) for r in rows]
+            return self.send_json({"items": items})
+
+        if path == "/api/my-reviews":
+            u = self.require_auth(conn)
+            if not u:
+                return
+            rows = conn.execute(
+                """
+                SELECT rv.*, p.name AS pg_name, p.locality AS pg_locality, p.slug AS pg_slug
+                FROM reviews rv
+                JOIN pgs p ON p.id = rv.pg_id
+                WHERE rv.user_id = ?
+                ORDER BY rv.created_at DESC
+                """,
+                (u["id"],),
+            ).fetchall()
+            return self.send_json({"items": [dict(r) for r in rows]})
+
+        if path == "/api/owner/pgs":
+            u = self.require_auth(conn, roles=("owner", "admin"))
+            if not u:
+                return
+            if u["role"] == "admin":
+                rows = conn.execute("SELECT * FROM pgs ORDER BY last_updated_at DESC").fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM pgs WHERE owner_id = ? ORDER BY last_updated_at DESC", (u["id"],)).fetchall()
+            return self.send_json({"items": [hydrate_pg(conn, r) for r in rows]})
+
+        if path == "/api/admin/overview":
+            if not self.require_auth(conn, roles=("admin",)):
+                return
+            stats = {
+                "total_users": conn.execute("SELECT COUNT(*) FROM users").fetchone()[0],
+                "total_owners": conn.execute("SELECT COUNT(*) FROM users WHERE role = 'owner'").fetchone()[0],
+                "total_pgs": conn.execute("SELECT COUNT(*) FROM pgs").fetchone()[0],
+                "pending_approvals": conn.execute("SELECT COUNT(*) FROM pgs WHERE approval_status = 'pending'").fetchone()[0],
+                "verified_listings": conn.execute("SELECT COUNT(*) FROM pgs WHERE verification_status = 'verified' AND approval_status = 'approved'").fetchone()[0],
+                "reported_open": conn.execute("SELECT COUNT(*) FROM reports WHERE status = 'open'").fetchone()[0],
+                "pending_reviews": conn.execute("SELECT COUNT(*) FROM reviews WHERE status = 'pending'").fetchone()[0],
+                "demo_listings": conn.execute("SELECT COUNT(*) FROM pgs WHERE is_demo = 1").fetchone()[0],
+            }
+            return self.send_json({"stats": stats})
+
+        if path == "/api/admin/pgs":
+            if not self.require_auth(conn, roles=("admin",)):
+                return
+            rows = conn.execute("SELECT * FROM pgs ORDER BY CASE approval_status WHEN 'pending' THEN 0 ELSE 1 END, last_updated_at DESC").fetchall()
+            return self.send_json({"items": [hydrate_pg(conn, r) for r in rows]})
+
+        if path == "/api/admin/users":
+            if not self.require_auth(conn, roles=("admin",)):
+                return
+            rows = conn.execute("SELECT * FROM users ORDER BY created_at DESC").fetchall()
+            return self.send_json({"items": [user_public(r) for r in rows]})
+
+        if path == "/api/admin/reviews":
+            if not self.require_auth(conn, roles=("admin",)):
+                return
+            rows = conn.execute(
+                """
+                SELECT rv.*, p.name AS pg_name, p.locality AS pg_locality
+                FROM reviews rv
+                JOIN pgs p ON p.id = rv.pg_id
+                ORDER BY CASE rv.status WHEN 'pending' THEN 0 WHEN 'flagged' THEN 1 ELSE 2 END, rv.created_at DESC
+                """
+            ).fetchall()
+            return self.send_json({"items": [dict(r) for r in rows]})
+
+        if path == "/api/admin/reports":
+            if not self.require_auth(conn, roles=("admin",)):
+                return
+            rows = conn.execute(
+                """
+                SELECT rp.*, u.name AS reporter_name
+                FROM reports rp
+                LEFT JOIN users u ON u.id = rp.reporter_user_id
+                ORDER BY CASE rp.status WHEN 'open' THEN 0 ELSE 1 END, rp.created_at DESC
+                """
+            ).fetchall()
+            return self.send_json({"items": [dict(r) for r in rows]})
+
+        if path == "/api/admin/amenities":
+            if not self.require_auth(conn, roles=("admin",)):
+                return
+            rows = conn.execute("SELECT * FROM amenities ORDER BY category, label").fetchall()
+            return self.send_json({"items": [dict(r) for r in rows]})
+
+        if path == "/api/admin/audit-logs":
+            if not self.require_auth(conn, roles=("admin",)):
+                return
+            rows = conn.execute(
+                """
+                SELECT a.*, u.name AS actor_name
+                FROM audit_logs a
+                LEFT JOIN users u ON u.id = a.actor_user_id
+                ORDER BY a.created_at DESC LIMIT 40
+                """
+            ).fetchall()
+            return self.send_json({"items": [dict(r) for r in rows]})
+
+        return self.send_json({"error": "Endpoint not found"}, 404)
+
+    # ---------------- POST API ----------------
+
+    def _handle_post_api(self, conn: sqlite3.Connection, path: str) -> None:
+        data = self.read_json()
+
+        # AI Assistant (available to guests & logged-in users)
+        if path == "/api/assistant":
+            msg = (data.get("message") or "").strip()
+            if not msg:
+                return self.send_json({"error": "Please enter a question."}, 400)
+            ctx_pg_id = safe_int(data.get("context_pg_id"))
+            comp_ids = data.get("compare_ids") if isinstance(data.get("compare_ids"), list) else []
+            res = run_assistant(conn, msg, context_pg_id=ctx_pg_id, compare_ids=comp_ids)
+            return self.send_json(res)
+
+        # Auth: Register
+        if path == "/api/auth/register":
+            name = (data.get("name") or "").strip()
+            email = (data.get("email") or "").strip().lower()
+            password = data.get("password") or ""
+            role = "owner" if data.get("account_type") == "owner" else "user"
+            if len(name) < 2:
+                return self.send_json({"error": "Please enter your full name."}, 400)
+            if not EMAIL_RE.match(email):
+                return self.send_json({"error": "Please enter a valid email address."}, 400)
+            if len(password) < 8:
+                return self.send_json({"error": "Password must be at least 8 characters."}, 400)
+            if conn.execute("SELECT 1 FROM users WHERE LOWER(email) = ?", (email,)).fetchone():
+                return self.send_json({"error": "An account with this email already exists. Please log in."}, 409)
+            pw_hash, salt = hash_password(password)
+            now = utc_now_iso()
+            cur = conn.execute(
+                """
+                INSERT INTO users (name, email, password_hash, password_salt, role, email_verified, phone_verified, city, preferences_json, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 0, 0, 'Bengaluru', '{}', 'active', ?, ?)
+                """,
+                (name, email, pw_hash, salt, role, now, now),
+            )
+            uid = cur.lastrowid
+            verify_token = create_auth_token(conn, uid, "email_verify", ttl_minutes=1440)
+            session_tok = create_session(conn, uid)
+            log_audit(conn, uid, "register_email", "user", uid, f"Registered as {role}")
+            conn.commit()
+            user_row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            resp = {
+                "user": user_public(user_row),
+                "message": "Account created! Please verify your email address.",
+                "email_verification_note": "SMTP is not configured in demo mode. Use the verification token below to test email verification." if EXPOSE_DEMO_AUTH_TOKENS else "Verification email sent.",
+            }
+            if EXPOSE_DEMO_AUTH_TOKENS:
+                resp["demo_verify_token"] = verify_token
+            return self.send_json(resp, 201, {"Set-Cookie": self._session_cookie_header(session_tok)})
+
+        # Auth: Login
+        if path == "/api/auth/login":
+            email = (data.get("email") or "").strip().lower()
+            password = data.get("password") or ""
+            if not EMAIL_RE.match(email) or not password:
+                return self.send_json({"error": "Please enter both email and password."}, 400)
+            row = conn.execute("SELECT * FROM users WHERE LOWER(email) = ?", (email,)).fetchone()
+            if not row or not row["password_hash"] or not verify_password(password, row["password_hash"], row["password_salt"]):
+                return self.send_json({"error": "Invalid email or password."}, 401)
+            if row["status"] == "suspended":
+                return self.send_json({"error": "This account has been suspended. Contact support."}, 403)
+            session_tok = create_session(conn, row["id"])
+            return self.send_json({"user": user_public(row)}, 200, {"Set-Cookie": self._session_cookie_header(session_tok)})
+
+        # Auth: Verify Email
+        if path == "/api/auth/verify-email":
+            token = (data.get("token") or "").strip()
+            if not token:
+                return self.send_json({"error": "Verification token is required."}, 400)
+            t_hash = hash_token(token)
+            row = conn.execute(
+                "SELECT * FROM auth_tokens WHERE token_hash = ? AND purpose = 'email_verify' AND used = 0 AND expires_at > ?",
+                (t_hash, utc_now_iso()),
+            ).fetchone()
+            if not row:
+                return self.send_json({"error": "Verification token is invalid or expired."}, 400)
+            conn.execute("UPDATE auth_tokens SET used = 1 WHERE token_hash = ?", (t_hash,))
+            conn.execute("UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?", (utc_now_iso(), row["user_id"]))
+            conn.commit()
+            user_row = conn.execute("SELECT * FROM users WHERE id = ?", (row["user_id"],)).fetchone()
+            return self.send_json({"message": "Email verified successfully!", "user": user_public(user_row)})
+
+        # Auth: Forgot Password
+        if path == "/api/auth/forgot-password":
+            email = (data.get("email") or "").strip().lower()
+            if not EMAIL_RE.match(email):
+                return self.send_json({"error": "Please enter a valid email address."}, 400)
+            row = conn.execute("SELECT * FROM users WHERE LOWER(email) = ?", (email,)).fetchone()
+            resp: dict[str, Any] = {
+                "message": "If an account exists for that email, a password reset link/token has been generated.",
+            }
+            if row:
+                reset_tok = create_auth_token(conn, row["id"], "password_reset", ttl_minutes=30)
+                if EXPOSE_DEMO_AUTH_TOKENS:
+                    resp["demo_reset_token"] = reset_tok
+                    resp["demo_note"] = "SMTP is not configured locally; token shown here for testing password reset."
+            return self.send_json(resp)
+
+        # Auth: Reset Password
+        if path == "/api/auth/reset-password":
+            token = (data.get("token") or "").strip()
+            new_pw = data.get("new_password") or ""
+            if len(new_pw) < 8:
+                return self.send_json({"error": "New password must be at least 8 characters."}, 400)
+            t_hash = hash_token(token)
+            row = conn.execute(
+                "SELECT * FROM auth_tokens WHERE token_hash = ? AND purpose = 'password_reset' AND used = 0 AND expires_at > ?",
+                (t_hash, utc_now_iso()),
+            ).fetchone()
+            if not row:
+                return self.send_json({"error": "Reset token is invalid or expired."}, 400)
+            pw_hash, salt = hash_password(new_pw)
+            conn.execute("UPDATE auth_tokens SET used = 1 WHERE token_hash = ?", (t_hash,))
+            conn.execute("UPDATE users SET password_hash = ?, password_salt = ?, updated_at = ? WHERE id = ?", (pw_hash, salt, utc_now_iso(), row["user_id"]))
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (row["user_id"],))
+            conn.commit()
+            return self.send_json({"message": "Password reset successfully. Please log in with your new password."})
+
+        # Auth: Send OTP (with cooldown rate limiting)
+        if path == "/api/auth/otp/send":
+            phone = normalize_phone(data.get("phone") or "")
+            if not PHONE_RE.match(phone):
+                return self.send_json({"error": "Enter a valid 10-digit mobile number (e.g. 9876543210)."}, 400)
+            recent = conn.execute(
+                "SELECT created_at FROM otp_requests WHERE phone = ? ORDER BY id DESC LIMIT 1",
+                (phone,),
+            ).fetchone()
+            if recent:
+                last_dt = datetime.fromisoformat(recent["created_at"])
+                elapsed = (datetime.now(timezone.utc) - last_dt).total_seconds()
+                if elapsed < 30:
+                    wait = int(30 - elapsed) + 1
+                    return self.send_json({"error": f"Please wait {wait}s before requesting another OTP."}, 429)
+
+            otp = f"{secrets.randbelow(900000) + 100000}"
+            salt = secrets.token_hex(8)
+            otp_hash = hashlib.sha256(f"{salt}:{otp}".encode("utf-8")).hexdigest()
+            expires = (datetime.now(timezone.utc) + timedelta(minutes=5)).replace(microsecond=0).isoformat()
+            conn.execute(
+                "INSERT INTO otp_requests (phone, otp_hash, salt, attempts, max_attempts, expires_at, verified, created_at) VALUES (?, ?, ?, 0, 3, ?, 0, ?)",
+                (phone, otp_hash, salt, expires, utc_now_iso()),
+            )
+            conn.commit()
+            resp = {
+                "phone": phone,
+                "expires_in_seconds": 300,
+                "message": "OTP generated (valid for 5 minutes, max 3 attempts)." if EXPOSE_DEMO_OTP else "OTP sent to your mobile number.",
+                "sms_gateway_configured": bool(SMS_API_KEY),
+            }
+            if EXPOSE_DEMO_OTP:
+                resp["demo_otp"] = otp
+                resp["demo_note"] = "Demo mode: SMS gateway key is not configured, so OTP is displayed locally for testing."
+            return self.send_json(resp)
+
+        # Auth: Verify OTP
+        if path == "/api/auth/otp/verify":
+            phone = normalize_phone(data.get("phone") or "")
+            otp = re.sub(r"\D+", "", str(data.get("otp") or ""))
+            name = (data.get("name") or "").strip()
+            if not PHONE_RE.match(phone) or len(otp) != 6:
+                return self.send_json({"error": "Enter a valid mobile number and 6-digit OTP."}, 400)
+            req = conn.execute(
+                "SELECT * FROM otp_requests WHERE phone = ? AND verified = 0 ORDER BY id DESC LIMIT 1",
+                (phone,),
+            ).fetchone()
+            if not req:
+                return self.send_json({"error": "No active OTP request found. Please request a new OTP."}, 400)
+            if req["expires_at"] <= utc_now_iso():
+                return self.send_json({"error": "OTP has expired. Please request a new one."}, 400)
+            if req["attempts"] >= req["max_attempts"]:
+                return self.send_json({"error": "Maximum retry attempts exceeded. Request a new OTP."}, 429)
+
+            expected = hashlib.sha256(f"{req['salt']}:{otp}".encode("utf-8")).hexdigest()
+            if not hmac.compare_digest(expected, req["otp_hash"]):
+                new_attempts = req["attempts"] + 1
+                conn.execute("UPDATE otp_requests SET attempts = ? WHERE id = ?", (new_attempts, req["id"]))
+                conn.commit()
+                left = max(0, req["max_attempts"] - new_attempts)
+                return self.send_json({"error": f"Incorrect OTP. {left} attempt(s) remaining."}, 401)
+
+            conn.execute("UPDATE otp_requests SET verified = 1 WHERE id = ?", (req["id"],))
+            user_row = conn.execute("SELECT * FROM users WHERE phone = ?", (phone,)).fetchone()
+            now = utc_now_iso()
+            if not user_row:
+                cur = conn.execute(
+                    """
+                    INSERT INTO users (name, phone, role, email_verified, phone_verified, city, preferences_json, status, created_at, updated_at)
+                    VALUES (?, ?, 'user', 0, 1, 'Bengaluru', '{}', 'active', ?, ?)
+                    """,
+                    (name or f"User {phone[-4:]}", phone, now, now),
+                )
+                uid = cur.lastrowid
+                user_row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+                log_audit(conn, uid, "register_phone_otp", "user", uid, "Created account via Phone OTP")
+            else:
+                if user_row["status"] == "suspended":
+                    return self.send_json({"error": "This account has been suspended."}, 403)
+                conn.execute("UPDATE users SET phone_verified = 1, updated_at = ? WHERE id = ?", (now, user_row["id"]))
+                user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_row["id"],)).fetchone()
+            session_tok = create_session(conn, user_row["id"])
+            conn.commit()
+            return self.send_json({"user": user_public(user_row)}, 200, {"Set-Cookie": self._session_cookie_header(session_tok)})
+
+        # Auth: Google Sign-In (verifies ID token with Google when GOOGLE_CLIENT_ID is configured; safe account linking)
+        if path == "/api/auth/google":
+            if not GOOGLE_CLIENT_ID:
+                return self.send_json(
+                    {
+                        "error": "Google Sign-In is not yet configured on this server. Add GOOGLE_CLIENT_ID to .env to enable live OAuth verification.",
+                        "configured": False,
+                    },
+                    501,
+                )
+            id_token = (data.get("id_token") or "").strip()
+            if not id_token:
+                return self.send_json({"error": "Google ID token is required."}, 400)
+            try:
+                verify_url = f"https://oauth2.googleapis.com/tokeninfo?id_token={urllib.parse.quote(id_token)}"
+                with urllib.request.urlopen(verify_url, timeout=8) as resp:
+                    info = json.loads(resp.read().decode("utf-8"))
+                if info.get("aud") != GOOGLE_CLIENT_ID or info.get("email_verified") != "true":
+                    return self.send_json({"error": "Google token verification failed."}, 401)
+                g_sub = info["sub"]
+                g_email = info["email"].lower()
+                g_name = info.get("name") or g_email.split("@")[0]
+            except Exception:
+                return self.send_json({"error": "Could not verify Google token."}, 401)
+
+            row = conn.execute("SELECT * FROM users WHERE google_sub = ? OR LOWER(email) = ?", (g_sub, g_email)).fetchone()
+            now = utc_now_iso()
+            if row:
+                # Account linking without duplicating email accounts
+                conn.execute("UPDATE users SET google_sub = ?, email_verified = 1, updated_at = ? WHERE id = ?", (g_sub, now, row["id"]))
+                uid = row["id"]
+            else:
+                cur = conn.execute(
+                    "INSERT INTO users (name, email, google_sub, role, email_verified, phone_verified, city, preferences_json, status, created_at, updated_at) VALUES (?, ?, ?, 'user', 1, 0, 'Bengaluru', '{}', 'active', ?, ?)",
+                    (g_name, g_email, g_sub, now, now),
+                )
+                uid = cur.lastrowid
+            session_tok = create_session(conn, uid)
+            conn.commit()
+            user_row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            return self.send_json({"user": user_public(user_row)}, 200, {"Set-Cookie": self._session_cookie_header(session_tok)})
+
+        # Auth: Logout
+        if path == "/api/auth/logout":
+            cookie_hdr = self.headers.get("Cookie", "")
+            if cookie_hdr:
+                c = http.cookies.SimpleCookie()
+                try:
+                    c.load(cookie_hdr)
+                    if SESSION_COOKIE_NAME in c and c[SESSION_COOKIE_NAME].value:
+                        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_token(c[SESSION_COOKIE_NAME].value),))
+                        conn.commit()
+                except http.cookies.CookieError:
+                    pass
+            return self.send_json({"message": "Logged out safely."}, 200, {"Set-Cookie": self._session_cookie_header(None)})
+
+        # Self-service switch to Owner role (never allows switching to admin)
+        if path == "/api/auth/become-owner":
+            u = self.require_auth(conn)
+            if not u:
+                return
+            if u["role"] == "user":
+                conn.execute("UPDATE users SET role = 'owner', updated_at = ? WHERE id = ?", (utc_now_iso(), u["id"]))
+                log_audit(conn, u["id"], "upgrade_to_owner", "user", u["id"], "User enabled PG Owner Portal")
+                conn.commit()
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (u["id"],)).fetchone()
+            return self.send_json({"user": user_public(row), "message": "PG Owner Portal enabled for your account."})
+
+        if path == "/api/profile/request-deletion":
+            u = self.require_auth(conn)
+            if not u:
+                return
+            conn.execute("UPDATE users SET status = 'deletion_requested', updated_at = ? WHERE id = ?", (utc_now_iso(), u["id"]))
+            log_audit(conn, u["id"], "account_deletion_requested", "user", u["id"], "User requested account deletion")
+            conn.commit()
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (u["id"],)).fetchone()
+            return self.send_json({"user": user_public(row), "message": "Account deletion request logged. An admin will process it promptly."})
+
+        # Favorites
+        m_fav = re.fullmatch(r"/api/favorites/(\d+)", path)
+        if m_fav:
+            u = self.require_auth(conn)
+            if not u:
+                return
+            pg_id = int(m_fav.group(1))
+            if not conn.execute("SELECT 1 FROM pgs WHERE id = ?", (pg_id,)).fetchone():
+                return self.send_json({"error": "Listing not found."}, 404)
+            conn.execute("INSERT OR IGNORE INTO favorites (user_id, pg_id, created_at) VALUES (?, ?, ?)", (u["id"], pg_id, utc_now_iso()))
+            conn.commit()
+            return self.send_json({"saved": True, "pg_id": pg_id})
+
+        # Submit Review
+        m_rev = re.fullmatch(r"/api/pgs/(\d+)/reviews", path)
+        if m_rev:
+            u = self.require_auth(conn)
+            if not u:
+                return
+            pg_id = int(m_rev.group(1))
+            if not conn.execute("SELECT 1 FROM pgs WHERE id = ? AND approval_status = 'approved'", (pg_id,)).fetchone():
+                return self.send_json({"error": "PG listing not found."}, 404)
+            comment = (data.get("comment") or "").strip()
+            if len(comment) < 10:
+                return self.send_json({"error": "Please write at least 10 characters in your review."}, 400)
+            fields = ["cleanliness", "food_quality", "safety", "staff_behaviour", "facilities", "value_for_money"]
+            scores = {}
+            for f in fields:
+                v = safe_float(data.get(f), min_val=1, max_val=5)
+                if v is None:
+                    return self.send_json({"error": f"Rating for {f.replace('_', ' ')} must be between 1 and 5."}, 400)
+                scores[f] = round(v, 1)
+            overall = safe_float(data.get("overall_rating"), min_val=1, max_val=5) or round(sum(scores.values()) / len(scores), 1)
+            dur = (data.get("stay_duration") or "").strip()[:60] or None
+            cur = conn.execute(
+                """
+                INSERT INTO reviews (pg_id, user_id, reviewer_name, overall_rating, cleanliness, food_quality, safety, staff_behaviour, facilities, value_for_money, comment, stay_duration, status, is_demo, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)
+                """,
+                (pg_id, u["id"], u["name"], overall, scores["cleanliness"], scores["food_quality"], scores["safety"], scores["staff_behaviour"], scores["facilities"], scores["value_for_money"], comment, dur, utc_now_iso()),
+            )
+            log_audit(conn, u["id"], "submit_review", "review", cur.lastrowid, f"Review submitted for PG #{pg_id} (pending moderation)")
+            conn.commit()
+            return self.send_json({"id": cur.lastrowid, "status": "pending", "message": "Thank you! Your review has been submitted for moderation before appearing publicly."}, 201)
+
+        # Report PG or Review
+        if path == "/api/reports":
+            u = self.require_auth(conn)
+            if not u:
+                return
+            t_type = data.get("target_type")
+            t_id = safe_int(data.get("target_id"))
+            reason = (data.get("reason") or "").strip()
+            details = (data.get("details") or "").strip()[:600]
+            if t_type not in ("pg", "review") or not t_id or len(reason) < 3:
+                return self.send_json({"error": "Invalid report details."}, 400)
+            cur = conn.execute(
+                "INSERT INTO reports (target_type, target_id, reporter_user_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, 'open', ?)",
+                (t_type, t_id, u["id"], reason, details, utc_now_iso()),
+            )
+            if t_type == "review":
+                conn.execute("UPDATE reviews SET status = 'flagged' WHERE id = ? AND status = 'approved'", (t_id,))
+            log_audit(conn, u["id"], "submit_report", t_type, t_id, reason)
+            conn.commit()
+            return self.send_json({"id": cur.lastrowid, "message": "Report submitted to our moderation team."}, 201)
+
+        # Owner: Create PG Listing
+        if path == "/api/owner/pgs":
+            u = self.require_auth(conn, roles=("owner", "admin"))
+            if not u:
+                return
+            pg_id, err = _validate_and_save_pg_payload(conn, data, owner_id=u["id"])
+            if err:
+                return self.send_json({"error": err}, 400)
+            log_audit(conn, u["id"], "create_pg", "pg", pg_id, f"Submitted new listing: {data.get('name')}")
+            conn.commit()
+            row = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
+            return self.send_json({"item": hydrate_pg(conn, row), "message": "Listing submitted! It is queued for admin approval and verification."}, 201)
+
+        # Owner: Upload Image (base64 JSON upload)
+        if path == "/api/owner/upload-image":
+            u = self.require_auth(conn, roles=("owner", "admin"))
+            if not u:
+                return
+            data_url = data.get("data_url") or ""
+            m_img = re.match(r"^data:(image/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$", data_url)
+            if not m_img:
+                return self.send_json({"error": "Only JPG, PNG, or WebP images are accepted."}, 400)
+            mime, b64 = m_img.group(1), m_img.group(2)
+            try:
+                raw_bytes = base64.b64decode(b64, validate=False)
+            except Exception:
+                return self.send_json({"error": "Invalid image encoding."}, 400)
+            if len(raw_bytes) > 4 * 1024 * 1024:
+                return self.send_json({"error": "Image size must be 4 MB or less."}, 400)
+            ext = ALLOWED_UPLOAD_EXT[mime]
+            filename = f"pg-{secrets.token_hex(12)}{ext}"
+            UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+            (UPLOADS_DIR / filename).write_bytes(raw_bytes)
+            return self.send_json({"url": f"/uploads/{filename}", "message": "Photo uploaded."}, 201)
+
+        # Admin: Create Amenity
+        if path == "/api/admin/amenities":
+            u = self.require_auth(conn, roles=("admin",))
+            if not u:
+                return
+            label = (data.get("label") or "").strip()
+            category = (data.get("category") or "Other").strip()
+            icon = (data.get("icon") or "check").strip()
+            slug = slugify(data.get("slug") or label).replace("-", "_")
+            if len(label) < 2:
+                return self.send_json({"error": "Amenity label required."}, 400)
+            conn.execute(
+                "INSERT OR IGNORE INTO amenities (slug, label, category, icon, active) VALUES (?, ?, ?, ?, 1)",
+                (slug, label, category, icon),
+            )
+            log_audit(conn, u["id"], "add_amenity", "amenity", None, f"Added amenity {label}")
+            conn.commit()
+            row = conn.execute("SELECT * FROM amenities WHERE slug = ?", (slug,)).fetchone()
+            return self.send_json({"item": dict(row)}, 201)
+
+        return self.send_json({"error": "Endpoint not found"}, 404)
+
+    # ---------------- PUT / PATCH / DELETE API ----------------
+
+    def _handle_put_api(self, conn: sqlite3.Connection, path: str) -> None:
+        data = self.read_json()
+
+        if path == "/api/profile":
+            u = self.require_auth(conn)
+            if not u:
+                return
+            name = (data.get("name") or u["name"]).strip()
+            city = (data.get("city") or u["city"] or "Bengaluru").strip()
+            phone = normalize_phone(data.get("phone") or "") if data.get("phone") else u.get("phone")
+            if len(name) < 2:
+                return self.send_json({"error": "Name must be at least 2 characters."}, 400)
+            prefs = data.get("preferences") if isinstance(data.get("preferences"), dict) else {}
+            conn.execute(
+                "UPDATE users SET name = ?, city = ?, phone = ?, preferences_json = ?, updated_at = ? WHERE id = ?",
+                (name, city, phone, json.dumps(prefs), utc_now_iso(), u["id"]),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (u["id"],)).fetchone()
+            return self.send_json({"user": user_public(row), "message": "Profile updated."})
+
+        m_opg = re.fullmatch(r"/api/owner/pgs/(\d+)", path)
+        if m_opg:
+            u = self.require_auth(conn, roles=("owner", "admin"))
+            if not u:
+                return
+            pg_id = int(m_opg.group(1))
+            existing = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
+            if not existing:
+                return self.send_json({"error": "Listing not found."}, 404)
+            if u["role"] != "admin" and existing["owner_id"] != u["id"]:
+                return self.send_json({"error": "You can only edit your own listings."}, 403)
+            _, err = _validate_and_save_pg_payload(conn, data, owner_id=existing["owner_id"] or u["id"], existing_pg_id=pg_id)
+            if err:
+                return self.send_json({"error": err}, 400)
+            log_audit(conn, u["id"], "update_pg", "pg", pg_id, "Owner updated listing details")
+            conn.commit()
+            row = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
+            return self.send_json({"item": hydrate_pg(conn, row), "message": "Listing updated and queued for re-verification."})
+
+        return self.send_json({"error": "Endpoint not found"}, 404)
+
+    def _handle_patch_api(self, conn: sqlite3.Connection, path: str) -> None:
+        data = self.read_json()
+
+        m_pg = re.fullmatch(r"/api/admin/pgs/(\d+)", path)
+        if m_pg:
+            u = self.require_auth(conn, roles=("admin",))
+            if not u:
+                return
+            pg_id = int(m_pg.group(1))
+            existing = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
+            if not existing:
+                return self.send_json({"error": "Listing not found."}, 404)
+            approval = data.get("approval_status", existing["approval_status"])
+            verification = data.get("verification_status", existing["verification_status"])
+            if approval not in ("approved", "pending", "rejected", "suspended"):
+                return self.send_json({"error": "Invalid approval_status."}, 400)
+            if verification not in VERIFICATION_META:
+                return self.send_json({"error": "Invalid verification_status."}, 400)
+            notes = data.get("verification_notes", existing["verification_notes"])
+            is_featured = 1 if data.get("is_featured", existing["is_featured"]) else 0
+            featured_label = (data.get("featured_label") or ("Sponsored / Featured" if is_featured else "")).strip() or None
+            verified_at = utc_now_iso() if (verification == "verified" and existing["verification_status"] != "verified") else existing["verified_at"]
+            conn.execute(
+                """
+                UPDATE pgs SET approval_status = ?, verification_status = ?, verification_notes = ?,
+                               is_featured = ?, featured_label = ?, verified_at = ?, last_updated_at = ?
+                WHERE id = ?
+                """,
+                (approval, verification, notes, is_featured, featured_label, verified_at, utc_now_iso(), pg_id),
+            )
+            log_audit(conn, u["id"], "admin_update_pg", "pg", pg_id, f"approval={approval}, verification={verification}, featured={is_featured}")
+            conn.commit()
+            row = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
+            return self.send_json({"item": hydrate_pg(conn, row), "message": "Listing updated."})
+
+        m_usr = re.fullmatch(r"/api/admin/users/(\d+)", path)
+        if m_usr:
+            u = self.require_auth(conn, roles=("admin",))
+            if not u:
+                return
+            target_id = int(m_usr.group(1))
+            existing = conn.execute("SELECT * FROM users WHERE id = ?", (target_id,)).fetchone()
+            if not existing:
+                return self.send_json({"error": "User not found."}, 404)
+            new_status = data.get("status", existing["status"])
+            new_role = data.get("role", existing["role"])
+            if target_id == u["id"] and new_status == "suspended":
+                return self.send_json({"error": "You cannot suspend your own admin account."}, 400)
+            if new_status not in ("active", "suspended", "deletion_requested") or new_role not in ("user", "owner", "admin"):
+                return self.send_json({"error": "Invalid role or status."}, 400)
+            conn.execute("UPDATE users SET status = ?, role = ?, updated_at = ? WHERE id = ?", (new_status, new_role, utc_now_iso(), target_id))
+            log_audit(conn, u["id"], "admin_update_user", "user", target_id, f"role={new_role}, status={new_status}")
+            conn.commit()
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (target_id,)).fetchone()
+            return self.send_json({"item": user_public(row)})
+
+        m_rev = re.fullmatch(r"/api/admin/reviews/(\d+)", path)
+        if m_rev:
+            u = self.require_auth(conn, roles=("admin",))
+            if not u:
+                return
+            rv_id = int(m_rev.group(1))
+            status = data.get("status")
+            if status not in ("approved", "pending", "rejected", "flagged"):
+                return self.send_json({"error": "Invalid review status."}, 400)
+            conn.execute("UPDATE reviews SET status = ? WHERE id = ?", (status, rv_id))
+            log_audit(conn, u["id"], "moderate_review", "review", rv_id, f"status={status}")
+            conn.commit()
+            return self.send_json({"id": rv_id, "status": status})
+
+        m_rep = re.fullmatch(r"/api/admin/reports/(\d+)", path)
+        if m_rep:
+            u = self.require_auth(conn, roles=("admin",))
+            if not u:
+                return
+            rp_id = int(m_rep.group(1))
+            status = data.get("status")
+            note = (data.get("admin_note") or "").strip()[:500]
+            if status not in ("open", "resolved", "dismissed"):
+                return self.send_json({"error": "Invalid report status."}, 400)
+            conn.execute("UPDATE reports SET status = ?, admin_note = ? WHERE id = ?", (status, note, rp_id))
+            log_audit(conn, u["id"], "resolve_report", "report", rp_id, f"status={status}")
+            conn.commit()
+            return self.send_json({"id": rp_id, "status": status})
+
+        m_am = re.fullmatch(r"/api/admin/amenities/(\d+)", path)
+        if m_am:
+            u = self.require_auth(conn, roles=("admin",))
+            if not u:
+                return
+            am_id = int(m_am.group(1))
+            active = 1 if data.get("active", True) else 0
+            conn.execute("UPDATE amenities SET active = ? WHERE id = ?", (active, am_id))
+            conn.commit()
+            return self.send_json({"id": am_id, "active": bool(active)})
+
+        return self.send_json({"error": "Endpoint not found"}, 404)
+
+    def _handle_delete_api(self, conn: sqlite3.Connection, path: str) -> None:
+        m_fav = re.fullmatch(r"/api/favorites/(\d+)", path)
+        if m_fav:
+            u = self.require_auth(conn)
+            if not u:
+                return
+            pg_id = int(m_fav.group(1))
+            conn.execute("DELETE FROM favorites WHERE user_id = ? AND pg_id = ?", (u["id"], pg_id))
+            conn.commit()
+            return self.send_json({"saved": False, "pg_id": pg_id})
+        return self.send_json({"error": "Endpoint not found"}, 404)
+
+
+def main() -> None:
+    conn = get_connection()
+    init_schema(conn)
+    seed_database(conn)
+    conn.close()
+
+    server = ThreadingHTTPServer((HOST, PORT), NammaStayHandler)
+    print(f"Namma Stay running at http://{HOST}:{PORT}")
+    print(f"Demo mode: {DEMO_MODE} | OTP preview: {EXPOSE_DEMO_OTP} | LLM API configured: {bool(GEMINI_API_KEY or OPENAI_API_KEY)}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down Namma Stay server...")
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Environment & Secrets
+.env
+.env.local
+.vercel/
+
+# Local runtime DB & uploads
+data/*.db
+data/*.db-wal
+data/*.db-shm
+frontend/uploads/*
+!frontend/uploads/.gitkeep
+
+# OS
+.DS_Store
+Thumbs.db

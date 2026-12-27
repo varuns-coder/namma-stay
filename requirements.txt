@@ -1,0 +1,5 @@
+# Namma Stay uses only the Python standard library (zero required packages).
+# Add optional SDKs here if you migrate database/storage/LLM providers in production:
+# pymongo>=4.8
+# google-genai>=0.1
+# cloudinary>=1.41

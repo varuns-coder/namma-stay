@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Namma Stay — Transparent PG Discovery &amp; Comparison</title>
+  <meta name="description" content="Don't just find a PG. Find the right PG. Transparent monthly pricing, verified information, smart comparisons, and location insights for students and working professionals." />
+  <meta name="theme-color" content="#0F5C54" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%230F5C54'/%3E%3Cpath d='M9 19l9-8 9 8v9a2 2 0 0 1-2 2H11a2 2 0 0 1-2-2v-9z' fill='none' stroke='%23ffffff' stroke-width='2.4' stroke-linejoin='round'/%3E%3Ccircle cx='18' cy='21' r='2.6' fill='%23F4B886'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to main content</a>
+
+  <!-- Top Demo Honesty Ribbon -->
+  <div class="demo-banner" role="note" id="demo-banner">
+    <div class="container demo-banner-inner">
+      <span><strong>Demo Preview Mode:</strong> Sample PG listings, rent insights, and owner contacts are clearly labeled illustrative data — no real properties or phone numbers are fabricated.</span>
+      <button type="button" class="demo-banner-close" id="demo-banner-close" aria-label="Dismiss demo notice">&times;</button>
+    </div>
+  </div>
+
+  <!-- Navigation Header -->
+  <header class="site-header" id="site-header"></header>
+
+  <!-- Main SPA View Container -->
+  <main id="main-content" tabindex="-1"></main>
+
+  <!-- Footer -->
+  <footer class="site-footer" id="site-footer"></footer>
+
+  <!-- Persistent Compare Tray (shows when >= 1 PG added) -->
+  <div class="compare-tray" id="compare-tray" hidden aria-live="polite"></div>
+
+  <!-- Floating AI Assistant -->
+  <div id="ai-assistant-root"></div>
+
+  <!-- Modal Root (Auth / Report / Gallery Lightbox) -->
+  <div id="modal-root"></div>
+
+  <!-- Toast Notifications -->
+  <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
