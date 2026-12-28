@@ -86,6 +86,38 @@ GENDER_CATEGORIES = (
     "not_disclosed",
 )
 
+USER_ROLES = (
+    "user",
+    "owner",
+    "research",
+    "admin",
+)
+
+RESEARCH_WORKFLOW_STATUSES = (
+    "DISCOVERED",
+    "DATA_COLLECTED",
+    "CONTACTED",
+    "OWNER_RESPONDED",
+    "ADMIN_REVIEW",
+    "PUBLISHED",
+    "NO_RESPONSE",
+    "INVALID_CONTACT",
+    "DUPLICATE_CANDIDATE",
+    "NEEDS_MORE_INFO",
+    "REJECTED",
+)
+
+SOURCE_TYPES = (
+    "official_website",
+    "public_directory",
+    "authorized_feed",
+    "public_listing",
+    "owner_conversation",
+    "owner_referral",
+    "owner_submission",
+    "osm",
+)
+
 LEGACY_VERIFICATION_MAP = {
     "verified": "physically_verified",
     "owner_provided": "owner_confirmed",
@@ -106,6 +138,7 @@ AMENITY_SEED = [
     ("common_bathroom", "Common bathroom", "Room", "droplets"),
     ("drinking_water", "Drinking water", "Utilities", "cup"),
     ("water_purifier", "Water purifier", "Utilities", "droplets"),
+    ("ro_water", "RO water", "Utilities", "droplets"),
     ("lift", "Lift", "Building", "arrow-up"),
     ("gym", "Gym", "Lifestyle", "dumbbell"),
     ("common_area", "Common area", "Lifestyle", "sofa"),
@@ -136,6 +169,11 @@ def verify_password(password: str, stored_hash: str, salt: str) -> bool:
 
 def hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def generate_ref_code(prefix: str = "NS") -> str:
+    stamp = datetime.now(timezone.utc).strftime("%y%m%d")
+    return f"{prefix}-{stamp}-{secrets.token_hex(3).upper()}"
 
 
 def slugify(text: str) -> str:
@@ -188,7 +226,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             google_sub TEXT UNIQUE,
             password_hash TEXT,
             password_salt TEXT,
-            role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('user', 'owner', 'admin')),
+            role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('user', 'owner', 'research', 'admin')),
             email_verified INTEGER NOT NULL DEFAULT 0,
             phone_verified INTEGER NOT NULL DEFAULT 0,
             city TEXT DEFAULT 'Bengaluru',
@@ -495,6 +533,117 @@ def init_schema(conn: sqlite3.Connection) -> None:
             FOREIGN KEY (reporter_user_id) REFERENCES users(id) ON DELETE SET NULL
         );
 
+        CREATE TABLE IF NOT EXISTS owner_profiles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL UNIQUE,
+            business_phone TEXT,
+            relationship_to_property TEXT,
+            contact_consent INTEGER NOT NULL DEFAULT 0,
+            publish_contact_consent INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS property_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER NOT NULL,
+            source_name TEXT NOT NULL,
+            source_type TEXT NOT NULL DEFAULT 'public_listing',
+            source_url TEXT,
+            advertised_rent_note TEXT,
+            collected_by_user_id INTEGER,
+            collected_at TEXT NOT NULL,
+            notes TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE,
+            FOREIGN KEY (collected_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS field_verifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER NOT NULL,
+            field_name TEXT NOT NULL,
+            verified_value TEXT,
+            verification_status TEXT NOT NULL DEFAULT 'verified'
+                CHECK(verification_status IN ('verified', 'unverified', 'needs_update')),
+            method TEXT,
+            verified_by_user_id INTEGER,
+            verified_at TEXT NOT NULL,
+            notes TEXT,
+            UNIQUE(pg_id, field_name),
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE,
+            FOREIGN KEY (verified_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS research_tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER NOT NULL UNIQUE,
+            assigned_to_user_id INTEGER,
+            workflow_status TEXT NOT NULL DEFAULT 'DISCOVERED',
+            priority_pilot TEXT NOT NULL DEFAULT 'bengaluru',
+            source_type TEXT,
+            research_notes TEXT,
+            missing_fields_json TEXT NOT NULL DEFAULT '[]',
+            follow_up_date TEXT,
+            date_collected TEXT,
+            updated_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE,
+            FOREIGN KEY (assigned_to_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS contact_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER NOT NULL,
+            actor_user_id INTEGER,
+            channel TEXT NOT NULL DEFAULT 'phone'
+                CHECK(channel IN ('phone', 'whatsapp', 'email', 'in_person', 'website')),
+            contact_target TEXT,
+            contacted_role TEXT NOT NULL DEFAULT 'unknown'
+                CHECK(contacted_role IN ('owner', 'manager', 'warden', 'representative', 'unknown')),
+            outcome TEXT NOT NULL DEFAULT 'no_answer'
+                CHECK(outcome IN ('reached', 'no_answer', 'invalid_number', 'owner_responded', 'callback_requested')),
+            response_summary TEXT,
+            needs_confirmation TEXT,
+            follow_up_date TEXT,
+            contacted_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE,
+            FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS admin_reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER,
+            submission_id INTEGER,
+            update_request_id INTEGER,
+            reviewer_user_id INTEGER,
+            decision TEXT NOT NULL,
+            notes TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE SET NULL,
+            FOREIGN KEY (reviewer_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS update_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER NOT NULL,
+            owner_user_id INTEGER NOT NULL,
+            reference_code TEXT NOT NULL UNIQUE,
+            changes_json TEXT NOT NULL,
+            previous_snapshot_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(status IN ('pending', 'approved', 'rejected', 'changes_requested')),
+            admin_notes TEXT,
+            submitted_at TEXT NOT NULL,
+            reviewed_at TEXT,
+            reviewed_by_user_id INTEGER,
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE,
+            FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (reviewed_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+
         CREATE TABLE IF NOT EXISTS audit_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             actor_user_id INTEGER,
@@ -775,6 +924,163 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         finally:
             conn.execute("PRAGMA foreign_keys = ON")
 
+    # Safely add 'research' role to legacy users CHECK constraint if missing
+    users_sql_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
+    users_sql = (users_sql_row["sql"] if users_sql_row else "") or ""
+    if users_sql and "'research'" not in users_sql:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE users_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    email TEXT UNIQUE,
+                    phone TEXT UNIQUE,
+                    google_sub TEXT UNIQUE,
+                    password_hash TEXT,
+                    password_salt TEXT,
+                    role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('user', 'owner', 'research', 'admin')),
+                    email_verified INTEGER NOT NULL DEFAULT 0,
+                    phone_verified INTEGER NOT NULL DEFAULT 0,
+                    city TEXT DEFAULT 'Bengaluru',
+                    preferences_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended', 'deletion_requested')),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO users_new (id, name, email, phone, google_sub, password_hash, password_salt, role, email_verified, phone_verified, city, preferences_json, status, created_at, updated_at)
+                SELECT id, name, email, phone, google_sub, password_hash, password_salt, role, email_verified, phone_verified, city, preferences_json, status, created_at, updated_at
+                FROM users
+                """
+            )
+            conn.execute("DROP TABLE users")
+            conn.execute("ALTER TABLE users_new RENAME TO users")
+            conn.commit()
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+
+    # Add hybrid collection columns to pgs, pg_rooms, owner_submissions, property_contacts, property_images
+    pg_cols_now = {r["name"] for r in conn.execute("PRAGMA table_info(pgs)").fetchall()}
+    for col, spec in [
+        ("state", "TEXT NOT NULL DEFAULT 'Karnataka'"),
+        ("wifi_charge_monthly", "INTEGER"),
+        ("meal_timings", "TEXT"),
+        ("kitchen_available", "INTEGER"),
+        ("contact_consent", "INTEGER NOT NULL DEFAULT 0"),
+        ("publish_contact_consent", "INTEGER NOT NULL DEFAULT 0"),
+        ("owner_relationship", "TEXT"),
+        ("submission_ref", "TEXT"),
+    ]:
+        if col not in pg_cols_now:
+            conn.execute(f"ALTER TABLE pgs ADD COLUMN {col} {spec}")
+
+    room_cols = {r["name"] for r in conn.execute("PRAGMA table_info(pg_rooms)").fetchall()}
+    for col, spec in [
+        ("furnishing", "TEXT"),
+        ("security_deposit", "INTEGER"),
+    ]:
+        if col not in room_cols:
+            conn.execute(f"ALTER TABLE pg_rooms ADD COLUMN {col} {spec}")
+
+    sub_cols = {r["name"] for r in conn.execute("PRAGMA table_info(owner_submissions)").fetchall()}
+    for col, spec in [
+        ("reference_code", "TEXT"),
+        ("owner_name", "TEXT"),
+        ("owner_phone", "TEXT"),
+        ("owner_email", "TEXT"),
+        ("relationship_to_property", "TEXT"),
+        ("contact_consent", "INTEGER NOT NULL DEFAULT 0"),
+        ("publish_contact_consent", "INTEGER NOT NULL DEFAULT 0"),
+        ("photo_permission_confirmed", "INTEGER NOT NULL DEFAULT 0"),
+        ("submission_type", "TEXT NOT NULL DEFAULT 'new_property'"),
+    ]:
+        if col not in sub_cols:
+            conn.execute(f"ALTER TABLE owner_submissions ADD COLUMN {col} {spec}")
+
+    ct_cols = {r["name"] for r in conn.execute("PRAGMA table_info(property_contacts)").fetchall()}
+    for col, spec in [
+        ("is_public_business", "INTEGER NOT NULL DEFAULT 0"),
+        ("consent_to_publish", "INTEGER NOT NULL DEFAULT 0"),
+    ]:
+        if col not in ct_cols:
+            conn.execute(f"ALTER TABLE property_contacts ADD COLUMN {col} {spec}")
+
+    img_cols = {r["name"] for r in conn.execute("PRAGMA table_info(property_images)").fetchall()}
+    for col, spec in [
+        ("permission_confirmed", "INTEGER NOT NULL DEFAULT 0"),
+        ("uploaded_by_user_id", "INTEGER"),
+    ]:
+        if col not in img_cols:
+            conn.execute(f"ALTER TABLE property_images ADD COLUMN {col} {spec}")
+
+    # Ensure new hybrid tables & indexes exist on upgraded DBs
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_research_tasks_status ON research_tasks(workflow_status, priority_pilot);
+        CREATE INDEX IF NOT EXISTS idx_contact_history_pg ON contact_history(pg_id, contacted_at);
+        CREATE INDEX IF NOT EXISTS idx_property_sources_pg ON property_sources(pg_id);
+        CREATE INDEX IF NOT EXISTS idx_field_verifications_pg ON field_verifications(pg_id);
+        CREATE INDEX IF NOT EXISTS idx_update_requests_status ON update_requests(status, pg_id);
+        CREATE INDEX IF NOT EXISTS idx_admin_reviews_pg ON admin_reviews(pg_id);
+        CREATE INDEX IF NOT EXISTS idx_pgs_submission_ref ON pgs(submission_ref);
+        """
+    )
+
+    # Idempotently backfill research_tasks & property_sources for AIT pilot & pending research leads
+    now_iso = utc_now_iso()
+    pilot_rows = conn.execute(
+        """
+        SELECT id, source_name, source_url, approval_status, verification_status, near_ait, created_at
+        FROM pgs
+        WHERE (near_ait = 1 OR approval_status = 'pending')
+          AND is_demo = 0
+        """
+    ).fetchall()
+    for pr in pilot_rows:
+        has_task = conn.execute("SELECT 1 FROM research_tasks WHERE pg_id = ?", (pr["id"],)).fetchone()
+        if not has_task:
+            if pr["approval_status"] == "approved":
+                wf = "PUBLISHED"
+            elif pr["approval_status"] == "rejected":
+                wf = "REJECTED"
+            else:
+                wf = "DISCOVERED"
+            src_low = (pr["source_name"] or "").lower()
+            src_type = "osm" if "openstreetmap" in src_low else ("owner_submission" if "owner" in src_low else "public_directory")
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO research_tasks
+                    (pg_id, workflow_status, priority_pilot, source_type, research_notes, date_collected, updated_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pr["id"],
+                    wf,
+                    "ait" if pr["near_ait"] else "bengaluru",
+                    src_type,
+                    "Backfilled from existing database record.",
+                    pr["created_at"],
+                    now_iso,
+                    now_iso,
+                ),
+            )
+        has_src = conn.execute("SELECT 1 FROM property_sources WHERE pg_id = ?", (pr["id"],)).fetchone()
+        if not has_src and pr["source_name"]:
+            src_low = (pr["source_name"] or "").lower()
+            src_type = "osm" if "openstreetmap" in src_low else ("owner_submission" if "owner" in src_low else "official_website" if pr["source_url"] and "openstreetmap" not in (pr["source_url"] or "") else "public_directory")
+            conn.execute(
+                """
+                INSERT INTO property_sources (pg_id, source_name, source_type, source_url, collected_at, notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (pr["id"], pr["source_name"], src_type, pr["source_url"], pr["created_at"], "Initial imported source record", now_iso),
+            )
+
     conn.commit()
 
 
@@ -1025,7 +1331,27 @@ def compute_pricing(pg: dict[str, Any], rooms: list[dict[str, Any]], selected_sh
             "display": f"₹{laundry_i:,}/mo",
         })
 
-    # Other mandatory recurring
+    # Other mandatory recurring (incl. Wi-Fi charge when separately disclosed)
+    wifi_amt = pg.get("wifi_charge_monthly")
+    if wifi_amt is not None and int(wifi_amt) > 0:
+        wifi_i = int(wifi_amt)
+        monthly_known_total += wifi_i
+        breakdown.append({
+            "key": "wifi",
+            "label": "Wi-Fi charges",
+            "status": "amount",
+            "amount": wifi_i,
+            "display": f"₹{wifi_i:,}/mo",
+        })
+    elif wifi_amt is not None and int(wifi_amt) == 0:
+        breakdown.append({
+            "key": "wifi",
+            "label": "Wi-Fi charges",
+            "status": "included",
+            "amount": 0,
+            "display": "Included in rent",
+        })
+
     other_amt = pg.get("other_recurring_monthly")
     other_lbl = (pg.get("other_recurring_label") or "Other mandatory charges").strip()
     if other_amt is not None and int(other_amt) > 0:
@@ -1512,11 +1838,13 @@ def hydrate_pg(
     pg["meals_dinner"] = _bool_or_none(pg.get("meals_dinner"))
     pg["veg_available"] = _bool_or_none(pg.get("veg_available"))
     pg["non_veg_available"] = _bool_or_none(pg.get("non_veg_available"))
+    pg["kitchen_available"] = _bool_or_none(pg.get("kitchen_available"))
+    pg["state"] = pg.get("state") or "Karnataka"
 
     rooms = [
         dict(r)
         for r in conn.execute(
-            "SELECT id, pg_id, room_type, sharing_count, ac_type, bathroom_type, monthly_rent, total_beds, available_beds, availability_status FROM pg_rooms WHERE pg_id = ? ORDER BY sharing_count ASC, monthly_rent ASC",
+            "SELECT id, pg_id, room_type, sharing_count, ac_type, bathroom_type, monthly_rent, security_deposit, furnishing, total_beds, available_beds, availability_status FROM pg_rooms WHERE pg_id = ? ORDER BY sharing_count ASC, monthly_rent ASC",
             (pg_id,),
         ).fetchall()
     ]
@@ -1614,6 +1942,12 @@ def hydrate_pg(
     elif pg.get("source_name") != "OpenStreetMap (ODbL)":
         pg["contact_whatsapp"] = None
 
+    # Never leak private unconsented owner phone/email publicly
+    if pg.get("source_name") == "Direct Owner Submission" and not pg.get("publish_contact_consent") and not confirmed_phone:
+        pg["contact_phone"] = None
+        pg["contact_whatsapp"] = None
+        pg["contact_email"] = None
+
     # Active authorized images from property_images (only owner_submitted or licensed shown publicly)
     auth_imgs = [
         dict(im)
@@ -1643,6 +1977,20 @@ def hydrate_pg(
             dict(vr)
             for vr in conn.execute(
                 "SELECT verification_status, method, evidence, admin_notes, created_at FROM verification_records WHERE pg_id = ? ORDER BY id DESC LIMIT 20",
+                (pg_id,),
+            ).fetchall()
+        ]
+        pg["field_verifications"] = [
+            dict(fv)
+            for fv in conn.execute(
+                "SELECT field_name, verified_value, verification_status, method, verified_at, notes FROM field_verifications WHERE pg_id = ? ORDER BY field_name ASC",
+                (pg_id,),
+            ).fetchall()
+        ]
+        pg["property_sources"] = [
+            dict(ps)
+            for ps in conn.execute(
+                "SELECT source_name, source_type, source_url, advertised_rent_note, collected_at, notes FROM property_sources WHERE pg_id = ? ORDER BY id DESC",
                 (pg_id,),
             ).fetchall()
         ]

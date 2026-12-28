@@ -1,20 +1,21 @@
 // Namma Stay — Main SPA Controller, Router, State & Pending-Action Auth Flow
+import { renderAdminPortal } from "./admin_portal.js";
 import { api, esc } from "./api.js";
 import { initAssistant } from "./assistant.js";
 import { compareBtnLabel, openAuthModal, showToast } from "./components.js";
 import { brandLogo, icon } from "./icons.js";
+import { renderOwnerPortal } from "./owner_portal.js";
+import { renderResearchWorkspace } from "./research_workspace.js";
 import {
-  renderAdminView,
-  renderAitView,
   renderAuthView,
   renderCompareView,
   renderExploreView,
   renderHomeView,
   renderLegalView,
   renderMapView,
-  renderOwnerView,
   renderPgDetailView,
   renderProfileView,
+  renderAitView,
 } from "./views.js";
 
 const COMPARE_KEY = "namma_stay_compare_ids";
@@ -81,7 +82,8 @@ function renderHeader() {
         <a href="#/acharya-institute" class="nav-link ${route.startsWith("/acharya-institute") || route.startsWith("/ait") ? "active" : ""}" data-nav="/acharya-institute">Near AIT</a>
         <a href="#/map" class="nav-link ${route.startsWith("/map") ? "active" : ""}" data-nav="/map">${icon("map")} Map</a>
         <a href="#/compare" class="nav-link ${route.startsWith("/compare") ? "active" : ""}" data-nav="/compare">${icon("compare")} Compare ${cmpCount ? `<span class="nav-count">${cmpCount}</span>` : ""}</a>
-        <a href="#/owner" class="nav-link ${route.startsWith("/owner") ? "active" : ""}" data-nav="/owner">For Owners</a>
+        <a href="#/owner" class="nav-link ${route.startsWith("/owner") ? "active" : ""}" data-nav="/owner">List Your PG</a>
+        ${u && (u.role === "research" || u.role === "admin") ? `<a href="#/research" class="nav-link ${route.startsWith("/research") ? "active" : ""}" data-nav="/research">Research</a>` : ""}
         ${u?.role === "admin" ? `<a href="#/admin" class="nav-link ${route.startsWith("/admin") ? "active" : ""}" data-nav="/admin">Admin</a>` : ""}
       </nav>
 
@@ -100,7 +102,8 @@ function renderHeader() {
       <a href="#/acharya-institute" class="nav-link" data-nav="/acharya-institute">PGs Near AIT</a>
       <a href="#/map" class="nav-link" data-nav="/map">Map Explorer</a>
       <a href="#/compare" class="nav-link" data-nav="/compare">Compare (${cmpCount})</a>
-      <a href="#/owner" class="nav-link" data-nav="/owner">For PG Owners</a>
+      <a href="#/owner" class="nav-link" data-nav="/owner">List Your PG (Owners)</a>
+      ${u && (u.role === "research" || u.role === "admin") ? `<a href="#/research" class="nav-link" data-nav="/research">Research Workspace</a>` : ""}
       ${u?.role === "admin" ? `<a href="#/admin" class="nav-link" data-nav="/admin">Admin Dashboard</a>` : ""}
       ${u ? `<a href="#/profile" class="btn btn-soft btn-sm" data-nav="/profile">My Profile (${esc(u.name)})</a>` : `<a href="#/login" class="btn btn-primary btn-sm" data-nav="/login">Log In / Register</a>`}
     </div>
@@ -139,7 +142,8 @@ function renderFooter() {
         <div>
           <h4>Portals</h4>
           <ul>
-            <li><a href="#/owner" data-nav="/owner">PG Owner Portal</a></li>
+            <li><a href="#/owner" data-nav="/owner">List Your PG (Owner Portal)</a></li>
+            <li><a href="#/research" data-nav="/research">Research Workspace</a></li>
             <li><a href="#/admin" data-nav="/admin">Admin Dashboard</a></li>
             <li><a href="#/profile" data-nav="/profile">User Profile</a></li>
           </ul>
@@ -348,9 +352,11 @@ async function renderRoute() {
   } else if (route.startsWith("/profile")) {
     await renderProfileView(main, ctx);
   } else if (route.startsWith("/owner")) {
-    await renderOwnerView(main, ctx);
+    await renderOwnerPortal(main, ctx);
+  } else if (route.startsWith("/research")) {
+    await renderResearchWorkspace(main, ctx);
   } else if (route.startsWith("/admin")) {
-    await renderAdminView(main, ctx);
+    await renderAdminPortal(main, ctx);
   } else if (route.startsWith("/terms")) {
     renderLegalView(main, "terms");
   } else if (route.startsWith("/privacy")) {

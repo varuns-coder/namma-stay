@@ -32,10 +32,14 @@ try:
         APPROVAL_STATUSES,
         BASE_DIR,
         OWNER_CONFIRMATION_STATUSES,
+        RESEARCH_WORKFLOW_STATUSES,
+        SOURCE_TYPES,
         UPLOADS_DIR,
+        USER_ROLES,
         VERIFICATION_STATUSES,
         add_property_contact,
         ensure_db_ready,
+        generate_ref_code,
         get_connection,
         hash_password,
         hash_token,
@@ -71,10 +75,14 @@ except ImportError:
         APPROVAL_STATUSES,
         BASE_DIR,
         OWNER_CONFIRMATION_STATUSES,
+        RESEARCH_WORKFLOW_STATUSES,
+        SOURCE_TYPES,
         UPLOADS_DIR,
+        USER_ROLES,
         VERIFICATION_STATUSES,
         add_property_contact,
         ensure_db_ready,
+        generate_ref_code,
         get_connection,
         hash_password,
         hash_token,
@@ -982,6 +990,8 @@ def _validate_and_save_pg_payload(
             "ac_type": ac,
             "bathroom_type": bath,
             "monthly_rent": rent,
+            "security_deposit": safe_int(r.get("security_deposit"), min_val=0, max_val=500000),
+            "furnishing": (r.get("furnishing") or "").strip()[:120] or None,
             "total_beds": safe_int(r.get("total_beds"), min_val=0, max_val=500),
             "available_beds": safe_int(r.get("available_beds"), min_val=0, max_val=500),
             "availability_status": (r.get("availability_status") or "Owner-reported").strip()[:60],
@@ -990,6 +1000,17 @@ def _validate_and_save_pg_payload(
     elec_type = data.get("electricity_charge_type") if data.get("electricity_charge_type") in ("included", "fixed", "metered", "not_disclosed") else "not_disclosed"
     food_inc_raw = data.get("food_included")
     food_inc = 1 if food_inc_raw in (1, True, "1", "true") else (0 if food_inc_raw in (0, False, "0", "false") else None)
+    kitchen_raw = data.get("kitchen_available")
+    kitchen_avail = 1 if kitchen_raw in (1, True, "1", "true") else (0 if kitchen_raw in (0, False, "0", "false") else None)
+    state_val = (data.get("state") or "Karnataka").strip()
+    postal_code = (data.get("postal_code") or "").strip()[:12] or None
+    nearby_landmark = (data.get("nearby_landmark") or "").strip()[:160] or None
+    audience_raw = (data.get("audience_type") or "not_disclosed").strip().lower()
+    audience_type = audience_raw if audience_raw in ("students", "professionals", "both", "not_disclosed") else "not_disclosed"
+    contact_consent = 1 if data.get("contact_consent") in (1, True, "1", "true") else 0
+    publish_consent = 1 if data.get("publish_contact_consent") in (1, True, "1", "true") else 0
+    owner_rel = (data.get("owner_relationship") or data.get("relationship_to_property") or "").strip()[:80] or None
+    submission_ref = (data.get("submission_ref") or "").strip() or (generate_ref_code("NS") if existing_pg_id is None else None)
 
     contact_phone = (data.get("contact_phone") or "").strip() or None
     contact_whatsapp = (data.get("contact_whatsapp") or "").strip() or None
@@ -1004,16 +1025,28 @@ def _validate_and_save_pg_payload(
     if existing_pg_id is None:
         existing_pgs = [
             dict(r)
-            for r in conn.execute("SELECT id, name, lat, lng, contact_phone FROM pgs").fetchall()
+            for r in conn.execute("SELECT id, name, lat, lng, contact_phone FROM pgs WHERE approval_status != 'deactivated'").fetchall()
         ]
         for ex in existing_pgs:
             dup, reason = is_likely_duplicate(name, lat, lng, contact_phone, ex)
             if dup:
-                return None, f"Possible duplicate listing detected ({reason}). Contact admin to claim the existing listing instead."
+                return None, f"Possible duplicate listing detected ({reason}, existing #{ex['id']} {ex['name']}). Contact admin to claim the existing listing instead."
 
-    # Never inject stock demo photos for real owner submissions
-    images = [str(u).strip() for u in (data.get("images") or []) if str(u).strip().startswith(("/uploads/", "https://", "http://"))]
-    photo_rights = "Owner-uploaded property photo" if images else None
+    # Accept image URL strings or {url, category, permission_confirmed} objects
+    raw_images = data.get("images") or []
+    images: list[str] = []
+    for item in raw_images:
+        u_str = str(item.get("url") if isinstance(item, dict) else item).strip()
+        if u_str.startswith(("/uploads/", "https://", "http://")):
+            images.append(u_str)
+    if images and data.get("photo_permission_confirmed") is False:
+        return None, "Please confirm that you have permission to submit the uploaded photographs."
+    photo_rights = "Owner-uploaded property photo (permission confirmed)" if images else None
+
+    # Do not store unconsented private contact details in public pgs contact columns
+    pub_phone = contact_phone if publish_consent else None
+    pub_whatsapp = contact_whatsapp if publish_consent else None
+    pub_email = contact_email if publish_consent else None
 
     now = utc_now_iso()
     if existing_pg_id is None:
@@ -1026,27 +1059,31 @@ def _validate_and_save_pg_payload(
         cur = conn.execute(
             """
             INSERT INTO pgs (
-                slug, owner_id, name, city, locality, address, lat, lng, description,
-                gender_category, food_included, food_notes,
+                slug, owner_id, name, city, state, locality, address, postal_code, nearby_landmark, audience_type,
+                lat, lng, description,
+                gender_category, food_included, food_notes, meal_timings, kitchen_available,
                 meals_breakfast, meals_lunch, meals_dinner, veg_available, non_veg_available,
-                food_charge_monthly, electricity_charge_type, electricity_charge_monthly,
+                food_charge_monthly, wifi_charge_monthly, electricity_charge_type, electricity_charge_monthly,
                 maintenance_monthly, laundry_monthly, other_recurring_label, other_recurring_monthly,
                 security_deposit, one_time_charges, one_time_charges_note, optional_charges_note,
                 furnishing, curfew_policy, visitor_policy, refund_policy, rules_text,
                 contact_phone, contact_whatsapp, contact_email, official_website,
+                contact_consent, publish_contact_consent, owner_relationship, submission_ref,
                 source_name, source_url, source_external_id, source_last_checked_at,
                 license_attribution, owner_confirmation_status, geo_validated, geo_validation_note,
                 photo_rights_note, distance_from_ait_km, near_ait, is_demo, is_featured, featured_label,
                 verification_status, verification_notes, approval_status, verified_at,
                 images_json, last_updated_at, created_at
             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?, ?,
-                ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 'Direct Owner Submission', ?, NULL, ?,
                 'Submitted directly by property owner/representative', 'pending_confirmation', 1, ?,
@@ -1056,14 +1093,17 @@ def _validate_and_save_pg_payload(
             )
             """,
             (
-                slug, owner_id, name, city, locality, address, lat, lng, description,
+                slug, owner_id, name, city, state_val, locality, address, postal_code, nearby_landmark, audience_type,
+                lat, lng, description,
                 gender, food_inc, (data.get("food_notes") or "").strip() or None,
+                (data.get("meal_timings") or "").strip()[:120] or None, kitchen_avail,
                 1 if data.get("meals_breakfast") else 0,
                 1 if data.get("meals_lunch") else 0,
                 1 if data.get("meals_dinner") else 0,
                 1 if data.get("veg_available") else 0,
                 1 if data.get("non_veg_available") else 0,
                 safe_int(data.get("food_charge_monthly"), min_val=0),
+                safe_int(data.get("wifi_charge_monthly"), min_val=0),
                 elec_type,
                 safe_int(data.get("electricity_charge_monthly"), min_val=0),
                 safe_int(data.get("maintenance_monthly"), min_val=0),
@@ -1079,7 +1119,8 @@ def _validate_and_save_pg_payload(
                 (data.get("visitor_policy") or "").strip() or None,
                 (data.get("refund_policy") or "").strip() or None,
                 (data.get("rules_text") or "").strip() or None,
-                contact_phone, contact_whatsapp, contact_email, official_website,
+                pub_phone, pub_whatsapp, pub_email, official_website,
+                contact_consent, publish_consent, owner_rel, submission_ref,
                 official_website, now, geo_note, photo_rights, ait_dist, is_near_ait,
                 json.dumps(images), now, now,
             ),
@@ -1090,14 +1131,16 @@ def _validate_and_save_pg_payload(
         conn.execute(
             """
             UPDATE pgs SET
-                name = ?, city = ?, locality = ?, address = ?, lat = ?, lng = ?, description = ?,
-                gender_category = ?, food_included = ?, food_notes = ?,
+                name = ?, city = ?, state = ?, locality = ?, address = ?, postal_code = ?, nearby_landmark = ?, audience_type = ?,
+                lat = ?, lng = ?, description = ?,
+                gender_category = ?, food_included = ?, food_notes = ?, meal_timings = ?, kitchen_available = ?,
                 meals_breakfast = ?, meals_lunch = ?, meals_dinner = ?, veg_available = ?, non_veg_available = ?,
-                food_charge_monthly = ?, electricity_charge_type = ?, electricity_charge_monthly = ?,
+                food_charge_monthly = ?, wifi_charge_monthly = ?, electricity_charge_type = ?, electricity_charge_monthly = ?,
                 maintenance_monthly = ?, laundry_monthly = ?, other_recurring_label = ?, other_recurring_monthly = ?,
                 security_deposit = ?, one_time_charges = ?, one_time_charges_note = ?, optional_charges_note = ?,
                 furnishing = ?, curfew_policy = ?, visitor_policy = ?, refund_policy = ?, rules_text = ?,
                 contact_phone = ?, contact_whatsapp = ?, contact_email = ?, official_website = ?,
+                contact_consent = ?, publish_contact_consent = ?, owner_relationship = ?,
                 source_last_checked_at = ?, geo_validated = 1, geo_validation_note = ?, photo_rights_note = ?,
                 distance_from_ait_km = ?, near_ait = ?,
                 verification_status = 'pending_review',
@@ -1106,14 +1149,17 @@ def _validate_and_save_pg_payload(
             WHERE id = ?
             """,
             (
-                name, city, locality, address, lat, lng, description,
+                name, city, state_val, locality, address, postal_code, nearby_landmark, audience_type,
+                lat, lng, description,
                 gender, food_inc, (data.get("food_notes") or "").strip() or None,
+                (data.get("meal_timings") or "").strip()[:120] or None, kitchen_avail,
                 1 if data.get("meals_breakfast") else 0,
                 1 if data.get("meals_lunch") else 0,
                 1 if data.get("meals_dinner") else 0,
                 1 if data.get("veg_available") else 0,
                 1 if data.get("non_veg_available") else 0,
                 safe_int(data.get("food_charge_monthly"), min_val=0),
+                safe_int(data.get("wifi_charge_monthly"), min_val=0),
                 elec_type,
                 safe_int(data.get("electricity_charge_monthly"), min_val=0),
                 safe_int(data.get("maintenance_monthly"), min_val=0),
@@ -1129,7 +1175,8 @@ def _validate_and_save_pg_payload(
                 (data.get("visitor_policy") or "").strip() or None,
                 (data.get("refund_policy") or "").strip() or None,
                 (data.get("rules_text") or "").strip() or None,
-                contact_phone, contact_whatsapp, contact_email, official_website,
+                pub_phone, pub_whatsapp, pub_email, official_website,
+                contact_consent, publish_consent, owner_rel,
                 now, geo_note, photo_rights, ait_dist, is_near_ait,
                 json.dumps(images), now, pg_id,
             ),
@@ -1140,10 +1187,10 @@ def _validate_and_save_pg_payload(
     for r in parsed_rooms:
         conn.execute(
             """
-            INSERT INTO pg_rooms (pg_id, room_type, sharing_count, ac_type, bathroom_type, monthly_rent, total_beds, available_beds, availability_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO pg_rooms (pg_id, room_type, sharing_count, ac_type, bathroom_type, monthly_rent, security_deposit, furnishing, total_beds, available_beds, availability_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (pg_id, r["room_type"], r["sharing_count"], r["ac_type"], r["bathroom_type"], r["monthly_rent"], r["total_beds"], r["available_beds"], r["availability_status"]),
+            (pg_id, r["room_type"], r["sharing_count"], r["ac_type"], r["bathroom_type"], r["monthly_rent"], r["security_deposit"], r["furnishing"], r["total_beds"], r["available_beds"], r["availability_status"]),
         )
 
     valid_slugs = {row["slug"] for row in conn.execute("SELECT slug FROM amenities WHERE active = 1").fetchall()}
@@ -1613,6 +1660,147 @@ class NammaStayHandler(BaseHTTPRequestHandler):
                 rows = conn.execute("SELECT * FROM pgs WHERE owner_id = ? ORDER BY last_updated_at DESC", (u["id"],)).fetchall()
             return self.send_json({"items": [hydrate_pg(conn, r) for r in rows]})
 
+        if path == "/api/owner/profile":
+            u = self.require_auth(conn, roles=("owner", "admin"))
+            if not u:
+                return
+            row = conn.execute("SELECT * FROM owner_profiles WHERE user_id = ?", (u["id"],)).fetchone()
+            return self.send_json({"profile": dict(row) if row else None})
+
+        if path == "/api/owner/submissions":
+            u = self.require_auth(conn, roles=("owner", "admin"))
+            if not u:
+                return
+            if u["role"] == "admin":
+                subs = conn.execute(
+                    """
+                    SELECT os.*, p.name AS pg_name, p.locality AS pg_locality, p.verification_status AS pg_verification, p.approval_status AS pg_approval
+                    FROM owner_submissions os
+                    LEFT JOIN pgs p ON p.id = os.pg_id
+                    ORDER BY os.id DESC LIMIT 50
+                    """
+                ).fetchall()
+                upds = conn.execute(
+                    """
+                    SELECT ur.*, p.name AS pg_name, p.locality AS pg_locality
+                    FROM update_requests ur
+                    JOIN pgs p ON p.id = ur.pg_id
+                    ORDER BY ur.id DESC LIMIT 50
+                    """
+                ).fetchall()
+            else:
+                subs = conn.execute(
+                    """
+                    SELECT os.*, p.name AS pg_name, p.locality AS pg_locality, p.verification_status AS pg_verification, p.approval_status AS pg_approval
+                    FROM owner_submissions os
+                    LEFT JOIN pgs p ON p.id = os.pg_id
+                    WHERE os.owner_user_id = ?
+                    ORDER BY os.id DESC LIMIT 50
+                    """,
+                    (u["id"],),
+                ).fetchall()
+                upds = conn.execute(
+                    """
+                    SELECT ur.*, p.name AS pg_name, p.locality AS pg_locality
+                    FROM update_requests ur
+                    JOIN pgs p ON p.id = ur.pg_id
+                    WHERE ur.owner_user_id = ?
+                    ORDER BY ur.id DESC LIMIT 50
+                    """,
+                    (u["id"],),
+                ).fetchall()
+            return self.send_json({
+                "submissions": [dict(r) for r in subs],
+                "update_requests": [dict(r) for r in upds],
+            })
+
+        # Research Team Workspace APIs (strictly research + admin roles)
+        if path == "/api/research/overview":
+            if not self.require_auth(conn, roles=("research", "admin")):
+                return
+            rows = conn.execute("SELECT workflow_status, priority_pilot, follow_up_date FROM research_tasks").fetchall()
+            by_status: dict[str, int] = {s: 0 for s in RESEARCH_WORKFLOW_STATUSES}
+            ait_total = 0
+            follow_ups_due = 0
+            today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            for r in rows:
+                ws = r["workflow_status"]
+                by_status[ws] = by_status.get(ws, 0) + 1
+                if r["priority_pilot"] == "ait":
+                    ait_total += 1
+                if r["follow_up_date"] and str(r["follow_up_date"])[:10] <= today_iso and ws not in ("PUBLISHED", "REJECTED"):
+                    follow_ups_due += 1
+            return self.send_json({
+                "total_tasks": len(rows),
+                "ait_pilot_count": ait_total,
+                "follow_ups_due": follow_ups_due,
+                "contact_attempts_total": conn.execute("SELECT COUNT(*) FROM contact_history").fetchone()[0],
+                "by_status": by_status,
+                "workflow_statuses": list(RESEARCH_WORKFLOW_STATUSES),
+                "source_types": list(SOURCE_TYPES),
+                "ait_subareas": AIT_PRIORITY_SUBAREAS,
+            })
+
+        if path == "/api/research/tasks":
+            if not self.require_auth(conn, roles=("research", "admin")):
+                return
+            pilot = (params.get("pilot", ["all"])[0] or "all").lower()
+            wf = (params.get("status", [""])[0] or "").upper()
+            q = (params.get("q", [""])[0] or "").strip().lower()
+            sql = """
+                SELECT rt.*, p.name, p.slug, p.locality, p.address, p.gender_category, p.lat, p.lng,
+                       p.distance_from_ait_km, p.near_ait, p.verification_status, p.approval_status,
+                       p.source_name, p.source_url, p.official_website, p.contact_phone, p.last_updated_at
+                FROM research_tasks rt
+                JOIN pgs p ON p.id = rt.pg_id
+                WHERE 1=1
+            """
+            args: list[Any] = []
+            if pilot == "ait":
+                sql += " AND (rt.priority_pilot = 'ait' OR p.near_ait = 1)"
+            if wf and wf in RESEARCH_WORKFLOW_STATUSES:
+                sql += " AND rt.workflow_status = ?"
+                args.append(wf)
+            sql += " ORDER BY CASE WHEN rt.priority_pilot='ait' THEN 0 ELSE 1 END, COALESCE(p.distance_from_ait_km, 999) ASC, rt.updated_at DESC"
+            items = []
+            for r in conn.execute(sql, args).fetchall():
+                d = dict(r)
+                if q:
+                    blob = f"{d.get('name','')} {d.get('locality','')} {d.get('address','')} {d.get('research_notes','')}".lower()
+                    if q not in blob:
+                        continue
+                cts = [dict(c) for c in conn.execute("SELECT id, contact_type, value, confirmation_status, label FROM property_contacts WHERE pg_id = ?", (d["pg_id"],)).fetchall()]
+                last_ch = conn.execute("SELECT contacted_at, outcome, contacted_role, follow_up_date, response_summary FROM contact_history WHERE pg_id = ? ORDER BY id DESC LIMIT 1", (d["pg_id"],)).fetchone()
+                d["contacts"] = cts
+                d["last_contact"] = dict(last_ch) if last_ch else None
+                d["contact_attempt_count"] = conn.execute("SELECT COUNT(*) FROM contact_history WHERE pg_id = ?", (d["pg_id"],)).fetchone()[0]
+                d["missing_fields"] = json.loads(d.pop("missing_fields_json", "[]") or "[]")
+                items.append(d)
+            return self.send_json({"items": items})
+
+        m_res_pg = re.fullmatch(r"/api/research/pgs/(\d+)", path)
+        if m_res_pg:
+            if not self.require_auth(conn, roles=("research", "admin")):
+                return
+            pg_id = int(m_res_pg.group(1))
+            row = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
+            if not row:
+                return self.send_json({"error": "Listing not found."}, 404)
+            pg = hydrate_pg(conn, row, include_details=True)
+            task = conn.execute("SELECT * FROM research_tasks WHERE pg_id = ?", (pg_id,)).fetchone()
+            contacts = [dict(c) for c in conn.execute("SELECT * FROM property_contacts WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()]
+            history = [dict(h) for h in conn.execute("SELECT ch.*, u.name AS actor_name FROM contact_history ch LEFT JOIN users u ON u.id = ch.actor_user_id WHERE ch.pg_id = ? ORDER BY ch.id DESC", (pg_id,)).fetchall()]
+            sources = [dict(s) for s in conn.execute("SELECT * FROM property_sources WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()]
+            images = [dict(im) for im in conn.execute("SELECT * FROM property_images WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()]
+            return self.send_json({
+                "pg": pg,
+                "task": dict(task) if task else None,
+                "contacts": contacts,
+                "contact_history": history,
+                "sources": sources,
+                "images": images,
+            })
+
         if path == "/api/admin/overview":
             if not self.require_auth(conn, roles=("admin",)):
                 return
@@ -1633,10 +1821,91 @@ class NammaStayHandler(BaseHTTPRequestHandler):
                 "confirmed_contacts": conn.execute("SELECT COUNT(*) FROM property_contacts WHERE confirmation_status = 'confirmed'").fetchone()[0],
                 "reported_open": conn.execute("SELECT COUNT(*) FROM reports WHERE status = 'open'").fetchone()[0],
                 "pending_reviews": conn.execute("SELECT COUNT(*) FROM reviews WHERE status = 'pending'").fetchone()[0],
+                "owner_submissions_count": conn.execute("SELECT COUNT(*) FROM owner_submissions").fetchone()[0],
+                "pending_update_requests": conn.execute("SELECT COUNT(*) FROM update_requests WHERE status = 'pending'").fetchone()[0],
+                "duplicate_candidates": conn.execute("SELECT COUNT(*) FROM research_tasks WHERE workflow_status = 'DUPLICATE_CANDIDATE'").fetchone()[0],
+                "total_discovered": conn.execute("SELECT COUNT(*) FROM research_tasks").fetchone()[0],
+                "published_pgs": conn.execute("SELECT COUNT(*) FROM pgs WHERE approval_status = 'approved'").fetchone()[0],
                 "demo_listings": conn.execute("SELECT COUNT(*) FROM pgs WHERE is_demo = 1").fetchone()[0],
                 "ingestion_runs_count": conn.execute("SELECT COUNT(*) FROM ingestion_runs").fetchone()[0],
             }
             return self.send_json({"stats": stats})
+
+        if path == "/api/admin/update-requests":
+            if not self.require_auth(conn, roles=("admin",)):
+                return
+            rows = conn.execute(
+                """
+                SELECT ur.*, p.name AS pg_name, p.locality AS pg_locality, p.verification_status AS pg_verification, u.name AS owner_name
+                FROM update_requests ur
+                JOIN pgs p ON p.id = ur.pg_id
+                LEFT JOIN users u ON u.id = ur.owner_user_id
+                ORDER BY CASE ur.status WHEN 'pending' THEN 0 ELSE 1 END, ur.id DESC
+                """
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["changes"] = json.loads(d.pop("changes_json", "{}") or "{}")
+                d["previous_snapshot"] = json.loads(d.pop("previous_snapshot_json", "{}") or "{}")
+                out.append(d)
+            return self.send_json({"items": out})
+
+        if path == "/api/admin/duplicates":
+            if not self.require_auth(conn, roles=("admin",)):
+                return
+            active = [dict(r) for r in conn.execute("SELECT id, name, locality, lat, lng, contact_phone, approval_status, source_name FROM pgs WHERE approval_status != 'deactivated' ORDER BY id ASC").fetchall()]
+            pairs = []
+            for i in range(len(active)):
+                if len(pairs) >= 40:
+                    break
+                for j in range(i + 1, len(active)):
+                    a, b = active[i], active[j]
+                    if a.get("lat") is not None and b.get("lat") is not None and abs(a["lat"] - b["lat"]) > 0.005:
+                        continue
+                    dup, reason = is_likely_duplicate(a["name"], a["lat"], a["lng"], a.get("contact_phone"), b)
+                    if dup:
+                        pairs.append({"a": a, "b": b, "reason": reason})
+                        if len(pairs) >= 40:
+                            break
+            return self.send_json({"pairs": pairs})
+
+        m_adm_dos = re.fullmatch(r"/api/admin/pgs/(\d+)/review-dossier", path)
+        if m_adm_dos:
+            if not self.require_auth(conn, roles=("admin",)):
+                return
+            pg_id = int(m_adm_dos.group(1))
+            row = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
+            if not row:
+                return self.send_json({"error": "Listing not found."}, 404)
+            pg = hydrate_pg(conn, row, include_details=True)
+            contacts = [dict(c) for c in conn.execute("SELECT * FROM property_contacts WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()]
+            sources = [dict(s) for s in conn.execute("SELECT * FROM property_sources WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()]
+            images = [dict(im) for im in conn.execute("SELECT * FROM property_images WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()]
+            fvs = [dict(f) for f in conn.execute("SELECT * FROM field_verifications WHERE pg_id = ? ORDER BY field_name ASC", (pg_id,)).fetchall()]
+            history = [dict(h) for h in conn.execute("SELECT ch.*, u.name AS actor_name FROM contact_history ch LEFT JOIN users u ON u.id = ch.actor_user_id WHERE ch.pg_id = ? ORDER BY ch.id DESC", (pg_id,)).fetchall()]
+            subs = [dict(s) for s in conn.execute("SELECT * FROM owner_submissions WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()]
+            reviews = [dict(rv) for rv in conn.execute("SELECT ar.*, u.name AS reviewer_name FROM admin_reviews ar LEFT JOIN users u ON u.id = ar.reviewer_user_id WHERE ar.pg_id = ? ORDER BY ar.id DESC", (pg_id,)).fetchall()]
+            task = conn.execute("SELECT * FROM research_tasks WHERE pg_id = ?", (pg_id,)).fetchone()
+            # Potential duplicates
+            dups = []
+            for ex in conn.execute("SELECT id, name, locality, lat, lng, contact_phone, approval_status FROM pgs WHERE id != ? AND approval_status != 'deactivated'", (pg_id,)).fetchall():
+                exd = dict(ex)
+                is_dup, reason = is_likely_duplicate(row["name"], row["lat"], row["lng"], row["contact_phone"], exd)
+                if is_dup:
+                    dups.append({**exd, "reason": reason})
+            return self.send_json({
+                "pg": pg,
+                "task": dict(task) if task else None,
+                "contacts": contacts,
+                "sources": sources,
+                "images": images,
+                "field_verifications": fvs,
+                "contact_history": history,
+                "submissions": subs,
+                "admin_reviews": reviews,
+                "duplicates": dups,
+            })
 
         if path == "/api/admin/contacts":
             if not self.require_auth(conn, roles=("admin",)):
@@ -2094,38 +2363,340 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             conn.commit()
             return self.send_json({"id": cur.lastrowid, "message": "Report submitted to our moderation team."}, 201)
 
-        # Owner: Create PG Listing
+        # Owner: Create PG Listing (8-step wizard -> always PENDING_REVIEW, never auto-published)
         if path == "/api/owner/pgs":
             u = self.require_auth(conn, roles=("owner", "admin"))
             if not u:
                 return
+            ref_code = generate_ref_code("NS")
+            data["submission_ref"] = ref_code
             pg_id, err = _validate_and_save_pg_payload(conn, data, owner_id=u["id"])
             if err:
                 return self.send_json({"error": err}, 400)
             now = utc_now_iso()
+            owner_name = (data.get("owner_name") or u["name"]).strip()
+            owner_phone = (data.get("owner_phone") or data.get("contact_phone") or "").strip() or None
+            owner_email = (data.get("owner_email") or data.get("contact_email") or u.get("email") or "").strip() or None
+            owner_rel = (data.get("owner_relationship") or data.get("relationship_to_property") or "Owner").strip()[:80]
+            c_consent = 1 if data.get("contact_consent") in (1, True, "1", "true") else 0
+            p_consent = 1 if data.get("publish_contact_consent") in (1, True, "1", "true") else 0
+            photo_perm = 1 if data.get("photo_permission_confirmed") in (1, True, "1", "true") else 0
+
+            # Persist owner profile safely
             conn.execute(
-                "INSERT INTO owner_submissions (pg_id, owner_user_id, payload_json, approval_status, submitted_at) VALUES (?, ?, ?, 'pending', ?)",
-                (pg_id, u["id"], json.dumps(data), now),
+                """
+                INSERT INTO owner_profiles (user_id, business_phone, relationship_to_property, contact_consent, publish_contact_consent, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    business_phone = COALESCE(excluded.business_phone, owner_profiles.business_phone),
+                    relationship_to_property = excluded.relationship_to_property,
+                    contact_consent = excluded.contact_consent,
+                    publish_contact_consent = excluded.publish_contact_consent,
+                    updated_at = excluded.updated_at
+                """,
+                (u["id"], owner_phone, owner_rel, c_consent, p_consent, now, now),
             )
-            if data.get("contact_phone"):
-                add_property_contact(conn, pg_id, "phone", str(data["contact_phone"]), label="Owner submitted", source_name="Direct Owner Submission", confirmation_status="unconfirmed")
+            conn.execute(
+                """
+                INSERT INTO owner_submissions (
+                    pg_id, owner_user_id, reference_code, owner_name, owner_phone, owner_email,
+                    relationship_to_property, contact_consent, publish_contact_consent, photo_permission_confirmed,
+                    submission_type, payload_json, approval_status, submitted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new_property', ?, 'pending', ?)
+                """,
+                (pg_id, u["id"], ref_code, owner_name, owner_phone, owner_email, owner_rel, c_consent, p_consent, photo_perm, json.dumps(data), now),
+            )
+            conn.execute(
+                """
+                INSERT INTO property_sources (pg_id, source_name, source_type, source_url, collected_by_user_id, collected_at, notes, created_at)
+                VALUES (?, 'Direct Owner Submission', 'owner_submission', ?, ?, ?, ?, ?)
+                """,
+                (pg_id, (data.get("official_website") or "").strip() or None, u["id"], now, f"Submission ref: {ref_code}", now),
+            )
+            if owner_phone:
+                add_property_contact(conn, pg_id, "phone", owner_phone, label=f"Owner business contact ({owner_rel})", source_name="Direct Owner Submission", confirmation_status="unconfirmed")
+                conn.execute("UPDATE property_contacts SET is_public_business = ?, consent_to_publish = ? WHERE pg_id = ? AND contact_type = 'phone' AND value = ?", (p_consent, p_consent, pg_id, owner_phone))
             if data.get("contact_whatsapp"):
-                add_property_contact(conn, pg_id, "whatsapp", str(data["contact_whatsapp"]), label="Owner WhatsApp", source_name="Direct Owner Submission", confirmation_status="unconfirmed")
-            if data.get("contact_email"):
-                add_property_contact(conn, pg_id, "email", str(data["contact_email"]), label="Owner email", source_name="Direct Owner Submission", confirmation_status="unconfirmed")
+                wa = str(data["contact_whatsapp"]).strip()
+                add_property_contact(conn, pg_id, "whatsapp", wa, label="Owner WhatsApp", source_name="Direct Owner Submission", confirmation_status="unconfirmed")
+                conn.execute("UPDATE property_contacts SET is_public_business = ?, consent_to_publish = ? WHERE pg_id = ? AND contact_type = 'whatsapp' AND value = ?", (p_consent, p_consent, pg_id, wa))
+            if owner_email:
+                add_property_contact(conn, pg_id, "email", owner_email, label="Owner email", source_name="Direct Owner Submission", confirmation_status="unconfirmed")
+                conn.execute("UPDATE property_contacts SET is_public_business = ?, consent_to_publish = ? WHERE pg_id = ? AND contact_type = 'email' AND value = ?", (p_consent, p_consent, pg_id, owner_email))
             if data.get("official_website"):
                 add_property_contact(conn, pg_id, "website", str(data["official_website"]), label="Official website", source_name="Direct Owner Submission", confirmation_status="unconfirmed")
-            for img_url in (data.get("images") or []):
-                if str(img_url).strip().startswith(("/uploads/", "https://", "http://")):
+            for raw_img in (data.get("images") or []):
+                if isinstance(raw_img, dict):
+                    img_url = str(raw_img.get("url") or "").strip()
+                    img_cat = raw_img.get("category") if raw_img.get("category") in ("general", "room", "bathroom", "exterior", "common_area", "dining") else "general"
+                else:
+                    img_url = str(raw_img).strip()
+                    img_cat = "general"
+                if img_url.startswith(("/uploads/", "https://", "http://")):
                     conn.execute(
-                        "INSERT INTO property_images (pg_id, image_url, category, rights_status, source_name, attribution, is_active, created_at) VALUES (?, ?, 'general', 'owner_submitted', 'Direct Owner Submission', 'Uploaded by property owner', 1, ?)",
-                        (pg_id, str(img_url).strip(), now),
+                        """
+                        INSERT INTO property_images (pg_id, image_url, category, rights_status, source_name, attribution, permission_confirmed, uploaded_by_user_id, is_active, created_at)
+                        VALUES (?, ?, ?, ?, 'Direct Owner Submission', 'Uploaded by property owner/representative', ?, ?, 1, ?)
+                        """,
+                        (pg_id, img_url, img_cat, "owner_submitted" if photo_perm else "unverified", photo_perm, u["id"], now),
                     )
-            log_verification_record(conn, pg_id, "pending_review", method="owner_submission", admin_notes="New owner submission awaiting moderation.", verified_by_user_id=u["id"])
-            log_audit(conn, u["id"], "create_pg", "pg", pg_id, f"Submitted new listing: {data.get('name')}")
+            log_verification_record(conn, pg_id, "pending_review", method="owner_submission", admin_notes=f"New owner submission {ref_code} awaiting admin review.", verified_by_user_id=u["id"])
+            log_audit(conn, u["id"], "create_pg", "pg", pg_id, f"Submitted new listing ({ref_code}): {data.get('name')}")
             conn.commit()
             row = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
-            return self.send_json({"item": hydrate_pg(conn, row), "message": "Listing submitted! It is queued for admin approval and verification."}, 201)
+            return self.send_json({
+                "item": hydrate_pg(conn, row),
+                "reference_code": ref_code,
+                "message": f"Listing submitted (Ref: {ref_code})! Status is PENDING_REVIEW until admin approval.",
+            }, 201)
+
+        # Owner: Submit Update Request (Module 7 — queues changes for admin review without overwriting live verified PG!)
+        m_upd = re.fullmatch(r"/api/owner/pgs/(\d+)/update-request", path)
+        if m_upd:
+            u = self.require_auth(conn, roles=("owner", "admin"))
+            if not u:
+                return
+            pg_id = int(m_upd.group(1))
+            existing = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
+            if not existing:
+                return self.send_json({"error": "Listing not found."}, 404)
+            if u["role"] != "admin" and existing["owner_id"] != u["id"]:
+                return self.send_json({"error": "You can only request updates for your own listings."}, 403)
+            prev_snap = hydrate_pg(conn, existing)
+            # Filter allowed updatable fields
+            allowed_keys = (
+                "description", "food_included", "food_notes", "meal_timings", "kitchen_available",
+                "food_charge_monthly", "wifi_charge_monthly", "electricity_charge_type", "electricity_charge_monthly",
+                "maintenance_monthly", "laundry_monthly", "security_deposit", "one_time_charges",
+                "meals_breakfast", "meals_lunch", "meals_dinner", "veg_available", "non_veg_available",
+                "contact_phone", "contact_whatsapp", "official_website", "curfew_policy", "refund_policy",
+                "rooms", "amenities", "images", "note",
+            )
+            changes = {k: data[k] for k in allowed_keys if k in data}
+            if not changes:
+                return self.send_json({"error": "No update fields provided."}, 400)
+            ref_code = generate_ref_code("UPD")
+            now = utc_now_iso()
+            cur = conn.execute(
+                """
+                INSERT INTO update_requests (pg_id, owner_user_id, reference_code, changes_json, previous_snapshot_json, status, submitted_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (pg_id, u["id"], ref_code, json.dumps(changes), json.dumps({k: prev_snap.get(k) for k in changes.keys() if k != "note"}), now),
+            )
+            log_audit(conn, u["id"], "submit_update_request", "pg", pg_id, f"Update request {ref_code} queued for admin review")
+            conn.commit()
+            return self.send_json({
+                "id": cur.lastrowid,
+                "reference_code": ref_code,
+                "status": "pending",
+                "message": f"Update request submitted (Ref: {ref_code}). Live verified details stay unchanged until admin approval.",
+            }, 201)
+
+        # Research Team: Discover & Register a PG candidate (never auto-publishes or auto-verifies!)
+        if path == "/api/research/discover":
+            u = self.require_auth(conn, roles=("research", "admin"))
+            if not u:
+                return
+            name = (data.get("name") or "").strip()
+            locality = (data.get("locality") or "").strip()
+            address = (data.get("address") or "").strip() or None
+            source_name = (data.get("source_name") or "").strip() or "Research Team Discovery"
+            source_type = data.get("source_type") if data.get("source_type") in SOURCE_TYPES else "public_directory"
+            source_url = (data.get("source_url") or "").strip() or None
+            official_website = (data.get("official_website") or "").strip() or None
+            if len(name) < 3 or not locality:
+                return self.send_json({"error": "Property name and Bengaluru locality are required."}, 400)
+            if source_url and not is_valid_url(source_url):
+                return self.send_json({"error": "Source URL must start with http:// or https://."}, 400)
+            if official_website and not is_valid_url(official_website):
+                return self.send_json({"error": "Official website URL must start with http:// or https://."}, 400)
+
+            lat = safe_float(data.get("lat"), min_val=-90, max_val=90)
+            lng = safe_float(data.get("lng"), min_val=-180, max_val=180)
+            if lat is None or lng is None:
+                loc_row = conn.execute("SELECT lat, lng FROM localities WHERE city='Bengaluru' AND LOWER(name)=LOWER(?) LIMIT 1", (locality,)).fetchone()
+                lat = loc_row["lat"] if loc_row else 12.9716
+                lng = loc_row["lng"] if loc_row else 77.5946
+
+            ok_geo, geo_note = validate_bengaluru_location(city="Bengaluru", address=address, locality=locality, state="Karnataka", lat=lat, lng=lng, require_coords=True)
+            if not ok_geo:
+                return self.send_json({"error": geo_note}, 400)
+
+            # Duplicate check
+            pub_phone = (data.get("contact_phone") or "").strip() or None
+            dup_matches = []
+            for ex in conn.execute("SELECT id, name, locality, lat, lng, contact_phone FROM pgs WHERE approval_status != 'deactivated'").fetchall():
+                exd = dict(ex)
+                is_dup, reason = is_likely_duplicate(name, lat, lng, pub_phone, exd)
+                if is_dup:
+                    dup_matches.append({"id": exd["id"], "name": exd["name"], "locality": exd["locality"], "reason": reason})
+            if dup_matches and not data.get("allow_duplicate_flag"):
+                return self.send_json({
+                    "error": f"Potential duplicate detected with existing listing #{dup_matches[0]['id']} ({dup_matches[0]['name']}). Review before creating.",
+                    "duplicates": dup_matches,
+                }, 409)
+
+            ait_dist = distance_from_ait_km(lat, lng)
+            is_near_ait = 1 if (ait_dist is not None and ait_dist <= AIT_RADIUS_KM) else 0
+            wf_status = "DUPLICATE_CANDIDATE" if dup_matches else (data.get("workflow_status") if data.get("workflow_status") in ("DISCOVERED", "DATA_COLLECTED", "NEEDS_MORE_INFO") else "DISCOVERED")
+            gender = data.get("gender_category") if data.get("gender_category") in ("boys", "girls", "unisex", "not_disclosed") else "not_disclosed"
+            food_inc_raw = data.get("food_included")
+            food_inc = 1 if food_inc_raw in (1, True, "1", "true") else (0 if food_inc_raw in (0, False, "0", "false") else None)
+
+            now = utc_now_iso()
+            base_slug = slugify(f"{name}-{locality}")
+            slug = base_slug
+            n = 1
+            while conn.execute("SELECT 1 FROM pgs WHERE slug = ?", (slug,)).fetchone():
+                n += 1
+                slug = f"{base_slug}-{n}"
+
+            cur = conn.execute(
+                """
+                INSERT INTO pgs (
+                    slug, name, city, state, locality, address, lat, lng, description,
+                    gender_category, food_included, food_notes, official_website,
+                    source_name, source_url, source_last_checked_at, license_attribution,
+                    owner_confirmation_status, geo_validated, geo_validation_note,
+                    distance_from_ait_km, near_ait, is_demo,
+                    verification_status, verification_notes, approval_status,
+                    images_json, last_updated_at, created_at
+                ) VALUES (
+                    ?, ?, 'Bengaluru', 'Karnataka', ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    'unconfirmed', 1, ?,
+                    ?, ?, 0,
+                    'source_listed', ?, 'pending',
+                    '[]', ?, ?
+                )
+                """,
+                (
+                    slug, name, locality, address, lat, lng, (data.get("description") or "").strip() or None,
+                    gender, food_inc, (data.get("food_notes") or "").strip() or None, official_website,
+                    source_name, source_url, now, f"Collected by research team via {source_type.replace('_', ' ')}. Pending admin review.",
+                    geo_note, ait_dist, is_near_ait,
+                    (data.get("research_notes") or "Discovered by research team — awaiting owner confirmation & admin review.").strip(),
+                    now, now,
+                ),
+            )
+            pg_id = cur.lastrowid
+
+            # Save advertised rooms ONLY if actually provided (never invent rent)
+            for r in (data.get("rooms") or []):
+                rent = safe_int(r.get("monthly_rent"), min_val=500, max_val=200000)
+                sharing = safe_int(r.get("sharing_count"), min_val=1, max_val=6)
+                if sharing:
+                    conn.execute(
+                        "INSERT INTO pg_rooms (pg_id, room_type, sharing_count, ac_type, bathroom_type, monthly_rent, availability_status) VALUES (?, ?, ?, ?, ?, ?, 'Source advertised')",
+                        (pg_id, (r.get("room_type") or f"{sharing}-Sharing").strip(), sharing, r.get("ac_type") or "not_disclosed", r.get("bathroom_type") or "not_disclosed", rent),
+                    )
+            valid_slugs = {row["slug"] for row in conn.execute("SELECT slug FROM amenities WHERE active = 1").fetchall()}
+            for slug_a in (data.get("amenities") or []):
+                if slug_a in valid_slugs:
+                    conn.execute("INSERT OR IGNORE INTO pg_amenities (pg_id, amenity_slug) VALUES (?, ?)", (pg_id, slug_a))
+
+            if pub_phone:
+                add_property_contact(conn, pg_id, "phone", pub_phone, label="Public business contact (unconfirmed)", source_name=source_name, source_url=source_url, confirmation_status="unconfirmed")
+            if official_website:
+                add_property_contact(conn, pg_id, "website", official_website, label="Official website", source_name=source_name, source_url=official_website, confirmation_status="unconfirmed")
+
+            conn.execute(
+                """
+                INSERT INTO property_sources (pg_id, source_name, source_type, source_url, advertised_rent_note, collected_by_user_id, collected_at, notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (pg_id, source_name, source_type, source_url, (data.get("advertised_rent_note") or "").strip() or None, u["id"], (data.get("date_collected") or now), (data.get("research_notes") or "").strip() or None, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO research_tasks (pg_id, assigned_to_user_id, workflow_status, priority_pilot, source_type, research_notes, missing_fields_json, follow_up_date, date_collected, updated_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (pg_id, u["id"], wf_status, "ait" if (is_near_ait or data.get("priority_pilot") == "ait") else "bengaluru", source_type, (data.get("research_notes") or "").strip() or None, json.dumps(data.get("missing_fields") or []), (data.get("follow_up_date") or "").strip() or None, (data.get("date_collected") or now), now, now),
+            )
+            record_field_sources(conn, pg_id, {
+                "name": (source_name, source_url, "source"),
+                "locality": (source_name, source_url, "source"),
+                **({"address": (source_name, source_url, "source")} if address else {}),
+                **({"official_website": (source_name, source_url, "source")} if official_website else {}),
+            }, fetched_at=now)
+            log_audit(conn, u["id"], "research_discover_pg", "pg", pg_id, f"Registered {name} ({wf_status}) via {source_type}")
+            conn.commit()
+            return self.send_json({
+                "pg_id": pg_id,
+                "workflow_status": wf_status,
+                "message": f"Registered '{name}' as {wf_status} (queued in Research Workspace; requires admin approval to publish).",
+            }, 201)
+
+        # Research Team: Log contact attempt (never auto-marks owner as confirmed!)
+        m_res_ct = re.fullmatch(r"/api/research/pgs/(\d+)/contacts", path)
+        if m_res_ct:
+            u = self.require_auth(conn, roles=("research", "admin"))
+            if not u:
+                return
+            pg_id = int(m_res_ct.group(1))
+            if not conn.execute("SELECT 1 FROM pgs WHERE id = ?", (pg_id,)).fetchone():
+                return self.send_json({"error": "Listing not found."}, 404)
+            channel = data.get("channel") if data.get("channel") in ("phone", "whatsapp", "email", "in_person", "website") else "phone"
+            role_c = data.get("contacted_role") if data.get("contacted_role") in ("owner", "manager", "warden", "representative", "unknown") else "unknown"
+            outcome = data.get("outcome") if data.get("outcome") in ("reached", "no_answer", "invalid_number", "owner_responded", "callback_requested") else "no_answer"
+            now = utc_now_iso()
+            cur = conn.execute(
+                """
+                INSERT INTO contact_history (pg_id, actor_user_id, channel, contact_target, contacted_role, outcome, response_summary, needs_confirmation, follow_up_date, contacted_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pg_id, u["id"], channel,
+                    (data.get("contact_target") or "").strip()[:120] or None,
+                    role_c, outcome,
+                    (data.get("response_summary") or "").strip()[:600] or None,
+                    (data.get("needs_confirmation") or "").strip()[:400] or None,
+                    (data.get("follow_up_date") or "").strip()[:20] or None,
+                    (data.get("contacted_at") or now),
+                    now,
+                ),
+            )
+            # Only advance task follow-up date; explicit status updates happen intentionally
+            if data.get("follow_up_date"):
+                conn.execute("UPDATE research_tasks SET follow_up_date = ?, updated_at = ? WHERE pg_id = ?", (str(data["follow_up_date"])[:20], now, pg_id))
+            log_audit(conn, u["id"], "log_contact_attempt", "pg", pg_id, f"channel={channel}, outcome={outcome}, role={role_c}")
+            conn.commit()
+            return self.send_json({"id": cur.lastrowid, "message": "Contact attempt recorded."}, 201)
+
+        # Admin: Mark individual field verification status
+        m_fv = re.fullmatch(r"/api/admin/pgs/(\d+)/field-verifications", path)
+        if m_fv:
+            u = self.require_auth(conn, roles=("admin",))
+            if not u:
+                return
+            pg_id = int(m_fv.group(1))
+            if not conn.execute("SELECT 1 FROM pgs WHERE id = ?", (pg_id,)).fetchone():
+                return self.send_json({"error": "Listing not found."}, 404)
+            field_name = (data.get("field_name") or "").strip()[:80]
+            st = data.get("verification_status") or "verified"
+            if not field_name or st not in ("verified", "unverified", "needs_update"):
+                return self.send_json({"error": "Valid field_name and verification_status required."}, 400)
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO field_verifications (pg_id, field_name, verified_value, verification_status, method, verified_by_user_id, verified_at, notes)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(pg_id, field_name) DO UPDATE SET
+                    verified_value = excluded.verified_value,
+                    verification_status = excluded.verification_status,
+                    method = excluded.method,
+                    verified_by_user_id = excluded.verified_by_user_id,
+                    verified_at = excluded.verified_at,
+                    notes = excluded.notes
+                """,
+                (pg_id, field_name, (data.get("verified_value") or "").strip() or None, st, (data.get("method") or "admin_check").strip(), u["id"], now, (data.get("notes") or "").strip() or None),
+            )
+            log_audit(conn, u["id"], "verify_field", "pg", pg_id, f"{field_name}={st}")
+            conn.commit()
+            return self.send_json({"pg_id": pg_id, "field_name": field_name, "verification_status": st, "message": f"Field '{field_name}' marked {st}."})
 
         # Admin: Merge duplicate PG record into target PG record
         if path == "/api/admin/pgs/merge":
@@ -2157,9 +2728,9 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             row = conn.execute("SELECT * FROM pgs WHERE id = ?", (tgt_id,)).fetchone()
             return self.send_json({"message": f"Merged '{src['name']}' into '{tgt['name']}'.", "target": hydrate_pg(conn, row)})
 
-        # Owner: Upload Image (base64 JSON upload)
+        # Owner: Upload Image (base64 JSON upload) — accessible to owner, research & admin
         if path == "/api/owner/upload-image":
-            u = self.require_auth(conn, roles=("owner", "admin"))
+            u = self.require_auth(conn, roles=("owner", "research", "admin"))
             if not u:
                 return
             data_url = data.get("data_url") or ""
@@ -2234,6 +2805,35 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             row = conn.execute("SELECT * FROM users WHERE id = ?", (u["id"],)).fetchone()
             return self.send_json({"user": user_public(row), "message": "Profile updated."})
 
+        if path == "/api/owner/profile":
+            u = self.require_auth(conn, roles=("owner", "admin"))
+            if not u:
+                return
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO owner_profiles (user_id, business_phone, relationship_to_property, contact_consent, publish_contact_consent, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    business_phone = excluded.business_phone,
+                    relationship_to_property = excluded.relationship_to_property,
+                    contact_consent = excluded.contact_consent,
+                    publish_contact_consent = excluded.publish_contact_consent,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    u["id"],
+                    (data.get("business_phone") or "").strip() or None,
+                    (data.get("relationship_to_property") or "").strip()[:80] or None,
+                    1 if data.get("contact_consent") else 0,
+                    1 if data.get("publish_contact_consent") else 0,
+                    now, now,
+                ),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM owner_profiles WHERE user_id = ?", (u["id"],)).fetchone()
+            return self.send_json({"profile": dict(row), "message": "Owner profile saved."})
+
         m_opg = re.fullmatch(r"/api/owner/pgs/(\d+)", path)
         if m_opg:
             u = self.require_auth(conn, roles=("owner", "admin"))
@@ -2257,6 +2857,111 @@ class NammaStayHandler(BaseHTTPRequestHandler):
 
     def _handle_patch_api(self, conn: sqlite3.Connection, path: str) -> None:
         data = self.read_json()
+
+        # Research Team: Update task workflow status (cannot publish directly!)
+        m_rt = re.fullmatch(r"/api/research/tasks/(\d+)", path)
+        if m_rt:
+            u = self.require_auth(conn, roles=("research", "admin"))
+            if not u:
+                return
+            task_id = int(m_rt.group(1))
+            existing = conn.execute("SELECT * FROM research_tasks WHERE id = ?", (task_id,)).fetchone()
+            if not existing:
+                return self.send_json({"error": "Research task not found."}, 404)
+            new_wf = data.get("workflow_status", existing["workflow_status"])
+            if new_wf not in RESEARCH_WORKFLOW_STATUSES:
+                return self.send_json({"error": f"Invalid workflow_status. Must be one of {RESEARCH_WORKFLOW_STATUSES}."}, 400)
+            if new_wf == "PUBLISHED" and u["role"] != "admin":
+                return self.send_json({"error": "Research team members cannot publish listings directly. Move to ADMIN_REVIEW instead."}, 403)
+            now = utc_now_iso()
+            missing_json = json.dumps(data["missing_fields"]) if isinstance(data.get("missing_fields"), list) else existing["missing_fields_json"]
+            conn.execute(
+                """
+                UPDATE research_tasks SET
+                    workflow_status = ?, research_notes = ?, missing_fields_json = ?,
+                    follow_up_date = ?, assigned_to_user_id = COALESCE(?, assigned_to_user_id), updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_wf,
+                    data.get("research_notes", existing["research_notes"]),
+                    missing_json,
+                    data.get("follow_up_date", existing["follow_up_date"]),
+                    safe_int(data.get("assigned_to_user_id")),
+                    now,
+                    task_id,
+                ),
+            )
+            if new_wf == "ADMIN_REVIEW":
+                conn.execute("UPDATE pgs SET verification_status = 'pending_review', last_updated_at = ? WHERE id = ? AND approval_status != 'approved'", (now, existing["pg_id"]))
+            log_audit(conn, u["id"], "update_research_task", "research_task", task_id, f"PG #{existing['pg_id']} -> {new_wf}")
+            conn.commit()
+            updated = conn.execute("SELECT * FROM research_tasks WHERE id = ?", (task_id,)).fetchone()
+            return self.send_json({"item": dict(updated), "message": f"Task moved to {new_wf}."})
+
+        # Admin: Review Owner Update Request (Module 7)
+        m_ur = re.fullmatch(r"/api/admin/update-requests/(\d+)", path)
+        if m_ur:
+            u = self.require_auth(conn, roles=("admin",))
+            if not u:
+                return
+            ur_id = int(m_ur.group(1))
+            ur = conn.execute("SELECT * FROM update_requests WHERE id = ?", (ur_id,)).fetchone()
+            if not ur:
+                return self.send_json({"error": "Update request not found."}, 404)
+            decision = data.get("status")
+            if decision not in ("approved", "rejected", "changes_requested"):
+                return self.send_json({"error": "Status must be approved, rejected, or changes_requested."}, 400)
+            notes = (data.get("admin_notes") or "").strip()[:500] or None
+            now = utc_now_iso()
+            if decision == "approved":
+                changes = json.loads(ur["changes_json"] or "{}")
+                pg_id = ur["pg_id"]
+                scalar_cols = (
+                    "description", "food_included", "food_notes", "meal_timings", "kitchen_available",
+                    "food_charge_monthly", "wifi_charge_monthly", "electricity_charge_type", "electricity_charge_monthly",
+                    "maintenance_monthly", "laundry_monthly", "security_deposit", "one_time_charges",
+                    "meals_breakfast", "meals_lunch", "meals_dinner", "veg_available", "non_veg_available",
+                    "official_website", "curfew_policy", "refund_policy",
+                )
+                sets, vals = [], []
+                for col in scalar_cols:
+                    if col in changes:
+                        sets.append(f"{col} = ?")
+                        vals.append(changes[col])
+                if sets:
+                    sets.append("last_updated_at = ?")
+                    vals.append(now)
+                    vals.append(pg_id)
+                    conn.execute(f"UPDATE pgs SET {', '.join(sets)} WHERE id = ?", vals)
+                if isinstance(changes.get("rooms"), list) and changes["rooms"]:
+                    conn.execute("DELETE FROM pg_rooms WHERE pg_id = ?", (pg_id,))
+                    for r in changes["rooms"]:
+                        rent = safe_int(r.get("monthly_rent"), min_val=500, max_val=200000)
+                        sharing = safe_int(r.get("sharing_count"), min_val=1, max_val=6)
+                        if rent and sharing:
+                            conn.execute(
+                                "INSERT INTO pg_rooms (pg_id, room_type, sharing_count, ac_type, bathroom_type, monthly_rent, security_deposit, furnishing, available_beds, availability_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                (pg_id, (r.get("room_type") or f"{sharing}-Sharing").strip(), sharing, r.get("ac_type") or "not_disclosed", r.get("bathroom_type") or "not_disclosed", rent, safe_int(r.get("security_deposit"), min_val=0), (r.get("furnishing") or "").strip() or None, safe_int(r.get("available_beds"), min_val=0), (r.get("availability_status") or "Owner-reported").strip()[:60]),
+                            )
+                if isinstance(changes.get("amenities"), list):
+                    valid_slugs = {row["slug"] for row in conn.execute("SELECT slug FROM amenities WHERE active = 1").fetchall()}
+                    conn.execute("DELETE FROM pg_amenities WHERE pg_id = ?", (pg_id,))
+                    for s in changes["amenities"]:
+                        if s in valid_slugs:
+                            conn.execute("INSERT OR IGNORE INTO pg_amenities (pg_id, amenity_slug) VALUES (?, ?)", (pg_id, s))
+                conn.execute("UPDATE pgs SET owner_confirmation_status = 'owner_confirmed', owner_confirmed_at = ?, last_updated_at = ? WHERE id = ?", (now, now, pg_id))
+            conn.execute(
+                "UPDATE update_requests SET status = ?, admin_notes = ?, reviewed_at = ?, reviewed_by_user_id = ? WHERE id = ?",
+                (decision, notes, now, u["id"], ur_id),
+            )
+            conn.execute(
+                "INSERT INTO admin_reviews (pg_id, update_request_id, reviewer_user_id, decision, notes, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (ur["pg_id"], ur_id, u["id"], decision, notes, now),
+            )
+            log_audit(conn, u["id"], "review_update_request", "update_request", ur_id, f"PG #{ur['pg_id']} {ur['reference_code']} -> {decision}. Prev={ur['previous_snapshot_json'][:240]}")
+            conn.commit()
+            return self.send_json({"id": ur_id, "status": decision, "message": f"Update request {decision}."})
 
         m_pg = re.fullmatch(r"/api/admin/pgs/(\d+)", path)
         if m_pg:
@@ -2302,6 +3007,21 @@ class NammaStayHandler(BaseHTTPRequestHandler):
                     admin_notes=notes,
                     verified_by_user_id=u["id"],
                 )
+            now = utc_now_iso()
+            # Keep owner_submissions, research_tasks & admin_reviews synchronized
+            decision_lbl = "changes_requested" if data.get("request_info") else (approval if approval in ("approved", "rejected") else verification)
+            conn.execute(
+                "INSERT INTO admin_reviews (pg_id, reviewer_user_id, decision, notes, created_at) VALUES (?, ?, ?, ?, ?)",
+                (pg_id, u["id"], decision_lbl, notes, now),
+            )
+            if approval in ("approved", "rejected") or data.get("request_info"):
+                sub_status = "changes_requested" if data.get("request_info") else approval
+                conn.execute(
+                    "UPDATE owner_submissions SET approval_status = ?, admin_notes = ?, reviewed_at = ? WHERE pg_id = ? AND approval_status = 'pending'",
+                    (sub_status, notes, now, pg_id),
+                )
+                wf_sync = "NEEDS_MORE_INFO" if data.get("request_info") else ("PUBLISHED" if approval == "approved" else "REJECTED")
+                conn.execute("UPDATE research_tasks SET workflow_status = ?, updated_at = ? WHERE pg_id = ?", (wf_sync, now, pg_id))
             log_audit(conn, u["id"], "admin_update_pg", "pg", pg_id, f"approval={approval}, verification={verification}, owner_conf={owner_conf}, featured={is_featured}")
             conn.commit()
             row = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
@@ -2361,7 +3081,7 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             new_role = data.get("role", existing["role"])
             if target_id == u["id"] and new_status == "suspended":
                 return self.send_json({"error": "You cannot suspend your own admin account."}, 400)
-            if new_status not in ("active", "suspended", "deletion_requested") or new_role not in ("user", "owner", "admin"):
+            if new_status not in ("active", "suspended", "deletion_requested") or new_role not in USER_ROLES:
                 return self.send_json({"error": "Invalid role or status."}, 400)
             conn.execute("UPDATE users SET status = ?, role = ?, updated_at = ? WHERE id = ?", (new_status, new_role, utc_now_iso(), target_id))
             log_audit(conn, u["id"], "admin_update_user", "user", target_id, f"role={new_role}, status={new_status}")
