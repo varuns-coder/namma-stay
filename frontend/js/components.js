@@ -105,6 +105,79 @@ export const SAMPLE_PHOTOS = [
   "/images/pg-single-room.jpg",
 ];
 
+// Real, CC / Public-Domain Wikimedia Commons photographs of actual Bengaluru localities
+// (Full file credits & licenses are bundled in /images/localities/attributions.json)
+export const LOCALITY_PHOTO_ANCHORS = [
+  { slug: "ait-soladevanahalli", label: "AIT Soladevanahalli", lat: 13.0857, lng: 77.4824, aliases: ["soladevanahalli", "acharya college main road", "achit nagar", "mspp colony", "thammenahalli village"], license: "CC BY-SA 3.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:A_far_view_of_the_AIT_admin_block.jpg" },
+  { slug: "nagasandra", label: "Nagasandra / Chikkabanavara", lat: 13.0481, lng: 77.5003, aliases: ["nagasandra", "chikkabanavara", "coconut garden layout", "hesaraghatta road"], license: "CC BY-SA 4.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:Nagasandra_metro_station_(as_of_Aug_%2722).jpg" },
+  { slug: "bellandur", label: "Bellandur", lat: 12.9259, lng: 77.6762, aliases: ["bellandur", "sarjapur road"], license: "CC BY-SA 3.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:Adarsh_Palm_Retreat_Row_Houses_Birds_Eye_View_6-23-2010_8-51-16_AM.jpg" },
+  { slug: "brookefield", label: "Brookefield / ITPL", lat: 12.9665, lng: 77.7166, aliases: ["brookefield", "mahadevapura", "cv raman nagar"], license: "CC BY-SA 4.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:ITPL-Whitefield-Bangalore1.jpg" },
+  { slug: "kundalahalli", label: "Kundalahalli", lat: 12.9690, lng: 77.7160, aliases: ["kundalahalli"], license: "CC BY-SA 4.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:Kundalahalli_Lake.jpg" },
+  { slug: "btm-layout", label: "BTM Layout", lat: 12.9166, lng: 77.6101, aliases: ["btm layout", "bommanahalli", "hosur road"], license: "CC BY-SA 4.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:BTM_Layout_metro_station_(Nov_%2724).jpg" },
+  { slug: "malleswaram", label: "Malleswaram", lat: 13.0068, lng: 77.5713, aliases: ["malleswaram", "malleshwaram", "rajajinagar", "vijayanagar"], license: "CC0", sourceUrl: "https://commons.wikimedia.org/wiki/File:Sampigeroad.JPG" },
+  { slug: "whitefield", label: "Whitefield", lat: 12.9698, lng: 77.7499, aliases: ["whitefield"], license: "CC BY-SA 4.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:Prestige_Shantiniketan_In_Whitefield_Main_Road.jpg" },
+  { slug: "basavanagudi", label: "Basavanagudi", lat: 12.9406, lng: 77.5738, aliases: ["basavanagudi", "banashankari"], license: "CC BY-SA", sourceUrl: "https://commons.wikimedia.org/wiki/File:Bugle_Rock_Kahale.jpg" },
+  { slug: "yelahanka", label: "Yelahanka", lat: 13.1007, lng: 77.5963, aliases: ["yelahanka", "jakkur"], license: "Public domain", sourceUrl: "https://commons.wikimedia.org/wiki/File:YelahankaNewTown.jpg" },
+  { slug: "electronic-city", label: "Electronic City", lat: 12.8456, lng: 77.6603, aliases: ["electronic city"], license: "CC BY-SA 2.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:Infosys_(4911287704).jpg" },
+  { slug: "seshadripuram", label: "Seshadripuram", lat: 12.9912, lng: 77.5784, aliases: ["seshadripuram"], license: "CC BY-SA 4.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:Arch_at_Mantri_Square,_Malleshwaram,_Bangalore_(2025)_01.jpg" },
+  { slug: "shivajinagar", label: "Shivajinagar", lat: 12.9857, lng: 77.6057, aliases: ["shivajinagar", "benson town", "vasanth nagar"], license: "CC BY-SA 3.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:Commercial_st.jpg" },
+  { slug: "hsr-layout", label: "HSR Layout", lat: 12.9116, lng: 77.6389, aliases: ["hsr layout"], license: "CC BY-SA 4.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:2,_Park_-_HSR_Layout,_Bengaluru.jpg" },
+  { slug: "marathahalli", label: "Marathahalli", lat: 12.9592, lng: 77.6974, aliases: ["marathahalli"], license: "CC BY-SA 3.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:Marathahalli_Bridge.JPG" },
+  { slug: "koramangala", label: "Koramangala", lat: 12.9352, lng: 77.6245, aliases: ["koramangala", "ejipura", "madiwala"], license: "Public domain", sourceUrl: "https://commons.wikimedia.org/wiki/File:Koramangala_Junction.JPG" },
+  { slug: "indiranagar", label: "Indiranagar", lat: 12.9784, lng: 77.6408, aliases: ["indiranagar", "domlur", "ulsoor", "murugeshpalya"], license: "CC BY-SA 4.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:Indiranagar_Metro_Station.jpg" },
+  { slug: "thanisandra", label: "Manyata / Thanisandra", lat: 13.0586, lng: 77.6305, aliases: ["thanisandra", "nagavara", "manyata tech park", "hebbal", "kalyan nagar", "kammanahalli", "hennur", "horamavu", "rt nagar", "bellary road"], license: "CC BY-SA 4.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:Manyata_Embassy_Business_Park.jpg" },
+  { slug: "rajarajeshwari-nagar", label: "Rajarajeshwari Nagar", lat: 12.9234, lng: 77.5196, aliases: ["rajarajeshwari nagar", "rr nagar"], license: "CC0", sourceUrl: "https://commons.wikimedia.org/wiki/File:RR_Nagar_Arch_(2010).jpg" },
+  { slug: "jayanagar", label: "Jayanagar", lat: 12.9299, lng: 77.5838, aliases: ["jayanagar", "jp nagar", "bannerghatta road"], license: "CC BY-SA 4.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:Jayanagar,_Bangalore.jpg" },
+  { slug: "kr-puram", label: "KR Puram", lat: 13.0012, lng: 77.6961, aliases: ["kr puram", "krishnarajapuram", "banaswadi"], license: "CC BY 3.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:Cable-Bridge_over_Krishnarajapuram_Railway_station.jpg" },
+  { slug: "kengeri", label: "Kengeri", lat: 12.9077, lng: 77.4820, aliases: ["kengeri"], license: "CC BY-SA 4.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:Kengeri_Bus_Terminal_metro_station_(2024)_03.jpg" },
+  { slug: "mathikere", label: "Mathikere", lat: 13.0334, lng: 77.5572, aliases: ["mathikere", "yeshwanthpur", "sanjay nagar", "peenya"], license: "CC BY-SA 4.0", sourceUrl: "https://commons.wikimedia.org/wiki/File:J_P_Park-1-mathikere-bangalore-India.jpg" },
+];
+
+const DEFAULT_CITY_ANCHOR = {
+  slug: "bengaluru",
+  label: "Bengaluru",
+  license: "CC BY-SA 4.0",
+  sourceUrl: "https://commons.wikimedia.org/wiki/File:UB_City_towers,_Bangalore_(2025).jpg",
+};
+
+function approxDistKm(lat1, lng1, lat2, lng2) {
+  const rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad;
+  const dLng = (lng2 - lng1) * rad;
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLng / 2) ** 2;
+  return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function findLocalityPhotoAnchor(pg) {
+  if (pg?.near_ait) {
+    const loc = String(pg?.locality || "").toLowerCase();
+    if (loc.includes("chikkabanavara") || loc.includes("nagasandra")) {
+      return LOCALITY_PHOTO_ANCHORS.find((a) => a.slug === "nagasandra");
+    }
+    return LOCALITY_PHOTO_ANCHORS.find((a) => a.slug === "ait-soladevanahalli");
+  }
+  const loc = String(pg?.locality || "").trim().toLowerCase();
+  if (loc) {
+    const exact = LOCALITY_PHOTO_ANCHORS.find((a) => a.aliases.includes(loc));
+    if (exact) return exact;
+  }
+  const lat = Number(pg?.lat);
+  const lng = Number(pg?.lng);
+  if (Number.isFinite(lat) && Number.isFinite(lng) && lat > 12.5 && lat < 13.5) {
+    let best = null;
+    let bestDist = Infinity;
+    for (const a of LOCALITY_PHOTO_ANCHORS) {
+      const d = approxDistKm(lat, lng, a.lat, a.lng);
+      if (d < bestDist) {
+        bestDist = d;
+        best = a;
+      }
+    }
+    if (best && bestDist <= 6.5) return best;
+  }
+  return DEFAULT_CITY_ANCHOR;
+}
+
 function photoHashIndex(pg) {
   const numericId = Number(pg?.id);
   if (Number.isFinite(numericId) && numericId > 0) {
@@ -120,15 +193,25 @@ function photoHashIndex(pg) {
 
 export function resolvePgPhotos(pg) {
   if (Array.isArray(pg?.images) && pg.images.length > 0) {
-    return { photos: pg.images, isSample: false };
+    return { photos: pg.images, isSample: false, isAreaPhoto: false, areaAnchor: null };
   }
+  const anchor = findLocalityPhotoAnchor(pg);
+  const areaUrl = `/images/localities/${anchor.slug}.jpg`;
   const start = photoHashIndex(pg);
-  const rotated = SAMPLE_PHOTOS.map((_, idx) => SAMPLE_PHOTOS[(start + idx) % SAMPLE_PHOTOS.length]);
-  return { photos: rotated, isSample: true };
+  const sampleInteriors = [
+    SAMPLE_PHOTOS[start % SAMPLE_PHOTOS.length],
+    SAMPLE_PHOTOS[(start + 1) % SAMPLE_PHOTOS.length],
+  ];
+  return {
+    photos: [areaUrl, ...sampleInteriors],
+    isSample: true,
+    isAreaPhoto: true,
+    areaAnchor: anchor,
+  };
 }
 
 export function pgCard(pg, { isCompared = false, compareFull = false, compareCount = 0, showAitDistance = false } = {}) {
-  const { photos, isSample } = resolvePgPhotos(pg);
+  const { photos, isSample, isAreaPhoto, areaAnchor } = resolvePgPhotos(pg);
   const hasPhoto = photos.length > 0;
   const img = hasPhoto ? photos[0] : null;
   const pr = pg.pricing || {};
@@ -138,16 +221,20 @@ export function pgCard(pg, { isCompared = false, compareFull = false, compareCou
   const miniAmenities = (pg.amenities || []).slice(0, 4).map((a) => `<span class="mini-tag">${esc(a.label)}</span>`).join("");
   const extraCount = Math.max(0, (pg.amenities || []).length - 4);
   const srcShort = pg.source_name ? pg.source_name.replace(" (ODbL)", "") : "Not disclosed";
+  const badgeText = isAreaPhoto && areaAnchor ? `Area · ${areaAnchor.label}` : "Sample photo";
+  const badgeTitle = isAreaPhoto && areaAnchor
+    ? `Real Wikimedia Commons photograph of ${areaAnchor.label} (${areaAnchor.license}) matched to this listing's location. Actual building/room photos not yet submitted by the owner.`
+    : "Illustrative sample photo — actual property photos have not been submitted by the owner yet.";
 
   return `
     <article class="pg-card" data-card-id="${pg.id}">
       <div class="pg-card-media ${hasPhoto ? "" : "pg-card-no-photo"}" data-nav="/pg/${esc(pg.slug)}">
         ${hasPhoto
-          ? `<img src="${esc(img)}" alt="${esc(pg.name)} — ${isSample ? "sample illustrative photo" : esc(pg.locality)}" loading="lazy" />`
+          ? `<img src="${esc(img)}" alt="${esc(isAreaPhoto && areaAnchor ? `${areaAnchor.label} neighbourhood near ${pg.name}` : `${pg.name} — ${pg.locality}`)}" loading="lazy" />`
           : `<div class="no-photo-placeholder">${icon("building")}<span>Photo not disclosed</span></div>`}
         <div class="pg-media-badges">
           ${pg.is_demo ? `<span class="badge badge-demo">Demo Data</span>` : ""}
-          ${isSample && !pg.is_demo ? `<span class="badge badge-sample" title="Illustrative sample photo — actual property photos have not been submitted by the owner yet.">Sample photo</span>` : ""}
+          ${isSample && !pg.is_demo ? `<span class="badge badge-sample" title="${esc(badgeTitle)}">${esc(badgeText)}</span>` : ""}
           ${pg.is_featured ? `<span class="badge badge-featured">${esc(pg.featured_label || "Featured")}</span>` : ""}
         </div>
         <button type="button" class="pg-fav-btn ${pg.is_favorite ? "saved" : ""}" data-fav-id="${pg.id}" aria-label="${pg.is_favorite ? "Remove from saved PGs" : "Save PG"}" title="${pg.is_favorite ? "Saved" : "Save PG"}">

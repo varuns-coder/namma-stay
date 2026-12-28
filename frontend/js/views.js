@@ -704,7 +704,7 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
 
   if (ctx.setActivePg) ctx.setActivePg({ id: pg.id, name: pg.name });
 
-  const { photos: imgs, isSample: isSamplePhotos } = resolvePgPhotos(pg);
+  const { photos: imgs, isSample: isSamplePhotos, isAreaPhoto, areaAnchor } = resolvePgPhotos(pg);
   const hasPhotos = imgs.length > 0;
   const meals = [
     pg.meals_breakfast ? "Breakfast" : null,
@@ -747,11 +747,11 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
         </div>
       </div>
 
-      <!-- Gallery (shows owner-submitted photos or clearly labeled illustrative sample photos) -->
+      <!-- Gallery (owner-submitted photos, or real locality neighbourhood photo + labeled sample interiors) -->
       ${hasPhotos ? `
-      <div class="detail-gallery" role="region" aria-label="${isSamplePhotos ? "Sample illustrative photographs" : "Property photographs"}">
-        <button type="button" class="gallery-main" data-lightbox="${esc(imgs[0])}" aria-label="View full ${isSamplePhotos ? "sample " : ""}photo 1 of ${esc(pg.name)}">
-          <img src="${esc(imgs[0])}" alt="${esc(pg.name)} ${isSamplePhotos ? "sample illustrative photo" : "main photo"}" />
+      <div class="detail-gallery" role="region" aria-label="${isAreaPhoto ? "Neighbourhood and sample photographs" : (isSamplePhotos ? "Sample illustrative photographs" : "Property photographs")}">
+        <button type="button" class="gallery-main" data-lightbox="${esc(imgs[0])}" aria-label="View full ${isAreaPhoto && areaAnchor ? `${esc(areaAnchor.label)} area photo` : `photo 1 of ${esc(pg.name)}`}">
+          <img src="${esc(imgs[0])}" alt="${esc(isAreaPhoto && areaAnchor ? `${areaAnchor.label} neighbourhood near ${pg.name}` : `${pg.name} main photo`)}" />
         </button>
         <div class="gallery-side">
           <button type="button" class="gallery-thumb" data-lightbox="${esc(imgs[1] || imgs[0])}" aria-label="View full ${isSamplePhotos ? "sample " : ""}photo 2 of ${esc(pg.name)}">
@@ -762,9 +762,11 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
           </button>
         </div>
       </div>
-      ${isSamplePhotos
-        ? `<div class="text-xs muted" style="margin:-0.85rem 0 1.25rem;"><span class="badge badge-sample" style="margin-right:0.4rem;">Sample Photos</span>Illustrative demo photos only — actual property photographs have not been submitted by the owner yet.</div>`
-        : (pg.photo_rights_note ? `<div class="text-xs muted" style="margin:-0.85rem 0 1.25rem;">Photo rights: ${esc(pg.photo_rights_note)}</div>` : "")}
+      ${isAreaPhoto && areaAnchor
+        ? `<div class="text-xs muted" style="margin:-0.85rem 0 1.25rem;display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem;"><span class="badge badge-sample">Area · ${esc(areaAnchor.label)}</span><span>Main photo: real <a href="${esc(areaAnchor.sourceUrl)}" target="_blank" rel="noopener noreferrer">Wikimedia Commons</a> photo (${esc(areaAnchor.license)}) matched to this listing's live Bengaluru location. Side thumbnails are illustrative sample PG interiors until owner submits photos.</span></div>`
+        : (isSamplePhotos
+          ? `<div class="text-xs muted" style="margin:-0.85rem 0 1.25rem;"><span class="badge badge-sample" style="margin-right:0.4rem;">Sample Photos</span>Illustrative demo photos only — actual property photographs have not been submitted by the owner yet.</div>`
+          : (pg.photo_rights_note ? `<div class="text-xs muted" style="margin:-0.85rem 0 1.25rem;">Photo rights: ${esc(pg.photo_rights_note)}</div>` : ""))}
       ` : `
       <div class="detail-no-photo" role="region" aria-label="No photographs available">
         ${icon("building")}
