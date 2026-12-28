@@ -1,5 +1,6 @@
 // Interactive SVG Locality Map with Pan, Zoom, Clickable PG & Landmark Pins
 import { esc, fmtINR } from "./api.js";
+import { genderLabel } from "./components.js";
 
 const LM_COLORS = {
   college: "#2b6cb0",
@@ -142,17 +143,22 @@ export function renderInteractiveMap(container, {
     const pgMarkup = pgs.map((pg) => {
       const [x, y] = project(pg.lat, pg.lng);
       const isSel = Number(pg.id) === Number(state.selectedId);
-      const priceLabel = pg.pricing?.estimated_monthly_total
-        ? `₹${Math.round(pg.pricing.estimated_monthly_total / 1000 * 10) / 10}k`
-        : (pg.pricing?.min_rent ? `₹${Math.round(pg.pricing.min_rent / 1000 * 10) / 10}k` : "PG");
+      const hasEst = pg.pricing?.estimated_monthly_total != null;
+      const isPartial = Boolean(pg.pricing?.is_partial);
+      const priceLabel = hasEst
+        ? `₹${Math.round(pg.pricing.estimated_monthly_total / 1000 * 10) / 10}k${isPartial ? "*" : ""}`
+        : (pg.pricing?.min_rent != null ? `₹${Math.round(pg.pricing.min_rent / 1000 * 10) / 10}k+` : "PG");
+      const priceNote = hasEst
+        ? (isPartial ? "partial est. monthly total (excludes undisclosed/metered items)" : "est. monthly total")
+        : (pg.pricing?.min_rent != null ? "starting base rent only (total not disclosed)" : "pricing not disclosed");
       const bg = isSel ? "#c96a2b" : (pg.verification_status === "physically_verified" ? "#0e7a55" : (pg.verification_status === "owner_confirmed" ? "#0f5c54" : "#3a5550"));
       return `
         <g class="map-pg-pin" data-pg-id="${pg.id}" transform="translate(${x}, ${y})" style="cursor:pointer;">
           ${isSel ? `<circle r="22" fill="rgba(201,106,43,0.22)"/>` : ""}
-          <rect x="-22" y="-26" width="44" height="22" rx="11" fill="${bg}" stroke="#fff" stroke-width="2"/>
+          <rect x="-25" y="-26" width="50" height="22" rx="11" fill="${bg}" stroke="#fff" stroke-width="2"/>
           <path d="M -5 -4 L 0 2 L 5 -4 Z" fill="${bg}"/>
           <text x="0" y="-11" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fff">${esc(priceLabel)}</text>
-          <title>${esc(pg.name)} — ${esc(pg.locality)}</title>
+          <title>${esc(pg.name)} — ${esc(pg.locality)} (${esc(priceNote)})</title>
         </g>`;
     }).join("");
 
@@ -161,7 +167,7 @@ export function renderInteractiveMap(container, {
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.5rem;">
           <div>
             <div style="font-weight:700;font-size:0.95rem;line-height:1.25;">${esc(selPg.name)}</div>
-            <div class="text-xs muted" style="margin-top:0.15rem;">${esc(selPg.locality)} · ${esc(selPg.gender_category === "not_disclosed" ? "Not disclosed" : selPg.gender_category)}</div>
+            <div class="text-xs muted" style="margin-top:0.15rem;">${esc(selPg.locality)} · ${esc(genderLabel(selPg.gender_category))}</div>
           </div>
           <button type="button" data-close-pop style="border:none;background:var(--surface-alt);width:24px;height:24px;border-radius:50%;">&times;</button>
         </div>

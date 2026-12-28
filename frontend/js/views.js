@@ -648,7 +648,7 @@ export async function renderMapView(root, ctx) {
         <div class="text-xs muted">${esc(pg.locality)} · ${esc(genderLabel(pg.gender_category))}</div>
         <div style="margin-top:0.35rem;display:flex;justify-content:space-between;align-items:center;" class="text-xs">
           <span class="tabular" style="font-weight:700;color:var(--brand);">Rent ${fmtINR(pg.pricing?.min_rent)}/mo</span>
-          <span>Est. ${pg.pricing?.estimated_monthly_total != null ? fmtINR(pg.pricing.estimated_monthly_total) : "N/A"}</span>
+          <span>Est. ${pg.pricing?.estimated_monthly_total != null ? fmtINR(pg.pricing.estimated_monthly_total) + "/mo" + (pg.pricing.is_partial ? " (partial)" : "") : "N/A"}</span>
         </div>
       </div>
     `).join("");

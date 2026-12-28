@@ -54,7 +54,7 @@ export function initAssistant({ getContext, onOpenPg, onApplyFilters, onOpenComp
                     ${m.recommended_pgs.map((p) => `
                       <div class="ai-rec-card" data-ai-pg="${esc(p.slug)}">
                         <strong>${esc(p.name)}</strong>
-                        <div class="text-xs muted">${esc(p.locality)} · Base ${fmtINR(p.pricing?.min_rent)}/mo · Est. ${p.pricing?.estimated_monthly_total != null ? fmtINR(p.pricing.estimated_monthly_total) + "/mo" : "Not disclosed"}</div>
+                        <div class="text-xs muted">${esc(p.locality)} · Base ${fmtINR(p.pricing?.min_rent)}/mo · Est. ${p.pricing?.estimated_monthly_total != null ? fmtINR(p.pricing.estimated_monthly_total) + "/mo" + (p.pricing.is_partial ? " (partial)" : "") : "Not disclosed"}</div>
                       </div>
                     `).join("")}
                   </div>
