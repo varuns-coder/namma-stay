@@ -12,6 +12,7 @@ import {
   pricingBreakdownCard,
   renderEmptyState,
   renderRatingBars,
+  resolvePgPhotos,
   sharingLabel,
   showToast,
   verificationBadge,
@@ -703,7 +704,7 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
 
   if (ctx.setActivePg) ctx.setActivePg({ id: pg.id, name: pg.name });
 
-  const imgs = Array.isArray(pg.images) ? pg.images : [];
+  const { photos: imgs, isSample: isSamplePhotos } = resolvePgPhotos(pg);
   const hasPhotos = imgs.length > 0;
   const meals = [
     pg.meals_breakfast ? "Breakfast" : null,
@@ -746,22 +747,24 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
         </div>
       </div>
 
-      <!-- Gallery (honest empty state when no rights-cleared photos exist) -->
+      <!-- Gallery (shows owner-submitted photos or clearly labeled illustrative sample photos) -->
       ${hasPhotos ? `
-      <div class="detail-gallery" role="region" aria-label="Property photographs">
-        <button type="button" class="gallery-main" data-lightbox="${esc(imgs[0])}" aria-label="View full photo 1 of ${esc(pg.name)}">
-          <img src="${esc(imgs[0])}" alt="${esc(pg.name)} main photo" />
+      <div class="detail-gallery" role="region" aria-label="${isSamplePhotos ? "Sample illustrative photographs" : "Property photographs"}">
+        <button type="button" class="gallery-main" data-lightbox="${esc(imgs[0])}" aria-label="View full ${isSamplePhotos ? "sample " : ""}photo 1 of ${esc(pg.name)}">
+          <img src="${esc(imgs[0])}" alt="${esc(pg.name)} ${isSamplePhotos ? "sample illustrative photo" : "main photo"}" />
         </button>
         <div class="gallery-side">
-          <button type="button" class="gallery-thumb" data-lightbox="${esc(imgs[1] || imgs[0])}" aria-label="View full photo 2 of ${esc(pg.name)}">
-            <img src="${esc(imgs[1] || imgs[0])}" alt="${esc(pg.name)} interior photo" />
+          <button type="button" class="gallery-thumb" data-lightbox="${esc(imgs[1] || imgs[0])}" aria-label="View full ${isSamplePhotos ? "sample " : ""}photo 2 of ${esc(pg.name)}">
+            <img src="${esc(imgs[1] || imgs[0])}" alt="${esc(pg.name)} ${isSamplePhotos ? "sample interior photo" : "interior photo"}" />
           </button>
-          <button type="button" class="gallery-thumb" data-lightbox="${esc(imgs[2] || imgs[0])}" aria-label="View full photo 3 of ${esc(pg.name)}">
-            <img src="${esc(imgs[2] || imgs[0])}" alt="${esc(pg.name)} common area photo" />
+          <button type="button" class="gallery-thumb" data-lightbox="${esc(imgs[2] || imgs[0])}" aria-label="View full ${isSamplePhotos ? "sample " : ""}photo 3 of ${esc(pg.name)}">
+            <img src="${esc(imgs[2] || imgs[0])}" alt="${esc(pg.name)} ${isSamplePhotos ? "sample common area photo" : "common area photo"}" />
           </button>
         </div>
       </div>
-      ${pg.photo_rights_note ? `<div class="text-xs muted" style="margin:-0.85rem 0 1.25rem;">Photo rights: ${esc(pg.photo_rights_note)}</div>` : ""}
+      ${isSamplePhotos
+        ? `<div class="text-xs muted" style="margin:-0.85rem 0 1.25rem;"><span class="badge badge-sample" style="margin-right:0.4rem;">Sample Photos</span>Illustrative demo photos only — actual property photographs have not been submitted by the owner yet.</div>`
+        : (pg.photo_rights_note ? `<div class="text-xs muted" style="margin:-0.85rem 0 1.25rem;">Photo rights: ${esc(pg.photo_rights_note)}</div>` : "")}
       ` : `
       <div class="detail-no-photo" role="region" aria-label="No photographs available">
         ${icon("building")}

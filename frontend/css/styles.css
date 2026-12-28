@@ -327,6 +327,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .badge-danger { background: var(--danger-soft); color: var(--danger); }
 .badge-neutral { background: var(--surface-alt); color: var(--ink-2); }
 .badge-demo { background: #263532; color: #f6d1ad; font-size: 0.68rem; letter-spacing: 0.03em; text-transform: uppercase; }
+.badge-sample { background: rgba(15, 25, 23, 0.72); color: #f5f7f6; font-size: 0.68rem; letter-spacing: 0.02em; backdrop-filter: blur(4px); border: 1px solid rgba(255, 255, 255, 0.2); }
 .badge-featured { background: var(--accent-soft); color: var(--accent); border: 1px solid #f0cfb4; }
 
 .chip {

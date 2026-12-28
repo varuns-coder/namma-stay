@@ -98,9 +98,39 @@ export function formatAitDistanceChips(pg) {
   return chips.length ? `<div class="ait-dist-chips">${chips.join("")}</div>` : "";
 }
 
+export const SAMPLE_PHOTOS = [
+  "/images/pg-building-exterior.jpg",
+  "/images/pg-double-room.jpg",
+  "/images/pg-common-area.jpg",
+  "/images/pg-single-room.jpg",
+];
+
+function photoHashIndex(pg) {
+  const numericId = Number(pg?.id);
+  if (Number.isFinite(numericId) && numericId > 0) {
+    return numericId % SAMPLE_PHOTOS.length;
+  }
+  const key = String(pg?.slug || pg?.name || "namma-stay");
+  let hash = 0;
+  for (let i = 0; i < key.length; i += 1) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  return hash % SAMPLE_PHOTOS.length;
+}
+
+export function resolvePgPhotos(pg) {
+  if (Array.isArray(pg?.images) && pg.images.length > 0) {
+    return { photos: pg.images, isSample: false };
+  }
+  const start = photoHashIndex(pg);
+  const rotated = SAMPLE_PHOTOS.map((_, idx) => SAMPLE_PHOTOS[(start + idx) % SAMPLE_PHOTOS.length]);
+  return { photos: rotated, isSample: true };
+}
+
 export function pgCard(pg, { isCompared = false, compareFull = false, compareCount = 0, showAitDistance = false } = {}) {
-  const hasPhoto = Array.isArray(pg.images) && pg.images.length > 0;
-  const img = hasPhoto ? pg.images[0] : null;
+  const { photos, isSample } = resolvePgPhotos(pg);
+  const hasPhoto = photos.length > 0;
+  const img = hasPhoto ? photos[0] : null;
   const pr = pg.pricing || {};
   const est = pr.estimated_monthly_total;
   const basisLabel = pr.base_sharing_label || (pr.base_sharing_count ? sharingLabel(pr.base_sharing_count) : null);
@@ -113,10 +143,11 @@ export function pgCard(pg, { isCompared = false, compareFull = false, compareCou
     <article class="pg-card" data-card-id="${pg.id}">
       <div class="pg-card-media ${hasPhoto ? "" : "pg-card-no-photo"}" data-nav="/pg/${esc(pg.slug)}">
         ${hasPhoto
-          ? `<img src="${esc(img)}" alt="${esc(pg.name)} — ${esc(pg.locality)}" loading="lazy" />`
+          ? `<img src="${esc(img)}" alt="${esc(pg.name)} — ${isSample ? "sample illustrative photo" : esc(pg.locality)}" loading="lazy" />`
           : `<div class="no-photo-placeholder">${icon("building")}<span>Photo not disclosed</span></div>`}
         <div class="pg-media-badges">
           ${pg.is_demo ? `<span class="badge badge-demo">Demo Data</span>` : ""}
+          ${isSample && !pg.is_demo ? `<span class="badge badge-sample" title="Illustrative sample photo — actual property photos have not been submitted by the owner yet.">Sample photo</span>` : ""}
           ${pg.is_featured ? `<span class="badge badge-featured">${esc(pg.featured_label || "Featured")}</span>` : ""}
         </div>
         <button type="button" class="pg-fav-btn ${pg.is_favorite ? "saved" : ""}" data-fav-id="${pg.id}" aria-label="${pg.is_favorite ? "Remove from saved PGs" : "Save PG"}" title="${pg.is_favorite ? "Saved" : "Save PG"}">
