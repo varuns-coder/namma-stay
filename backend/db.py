@@ -118,6 +118,113 @@ SOURCE_TYPES = (
     "osm",
 )
 
+OUTREACH_STATUSES = (
+    "not_contacted",
+    "contact_attempted",
+    "response_received",
+    "information_received",
+    "unable_to_verify",
+)
+
+OUTREACH_EVIDENCE_STATUSES = (
+    "missing",
+    "directory_claim",
+    "official_website",
+    "owner_confirmed",
+)
+
+OUTREACH_SOURCE_TYPES = (
+    "owner_direct",
+    "official_website",
+    "official_document",
+    "directory",
+    "other",
+)
+
+OUTREACH_RESPONDER_ROLES = (
+    "owner",
+    "manager",
+    "warden",
+    "representative",
+)
+
+ACTION_QUEUE_RECOMMENDATIONS = (
+    "candidate_for_removal_review",
+    "retain_with_warning",
+    "needs_human_confirmation",
+    "retain",
+)
+
+ACTION_QUEUE_RECOMMENDATION_LABELS = {
+    "candidate_for_removal_review": "Candidate for removal review",
+    "retain_with_warning": "Retain with warning",
+    "needs_human_confirmation": "Needs human confirmation",
+    "retain": "Retain",
+}
+
+INITIAL_ACTION_QUEUE_SEED = (
+    (
+        376,
+        1,
+        "candidate_for_removal_review",
+        "Justdial labels New Metro Boys PG near Acharya College / Achitnagar as 'Closed Down'; zero active listings appeared on other major directories. Closure is NOT conclusively proven.",
+        "reports/ait_priority_listing_reliability_audit.md",
+        "Confirm whether building is permanently closed, renamed, or reopened under new management before any removal review.",
+    ),
+    (
+        384,
+        2,
+        "retain_with_warning",
+        "Live official site (mlvpg.com) claims boys & girls accommodation (female staff for girls), biometric/CCTV, and starting rents ₹7,500–₹13,000/mo. DB still holds gender='not_disclosed', walk=None, missing deposit/curfew/refund/AC tiers, and stale verification_notes contradicting physically_verified/owner_confirmed.",
+        "reports/ait_priority_listing_reliability_audit.md",
+        "Confirm separate boys/girls wings, room-level amenity inclusions, deposit, refund/deduction rules, notice period, curfew, AC split, walking route, and reconcile stale verification_notes.",
+    ),
+    (
+        380,
+        3,
+        "needs_human_confirmation",
+        "No active zolostays.com property page surfaced (only Zolo Astro & Zolo Bellatrix appear); Justdial still references Zolo Camaro. Unavailable webpage is NOT proof of closure.",
+        "reports/ait_priority_listing_reliability_audit.md",
+        "Verify via Zolo app or on-site signboard whether active, renamed, or closed, and confirm gender category. Do not merge with Zolo Astro or pending #387.",
+    ),
+    (
+        374,
+        4,
+        "needs_human_confirmation",
+        "OSM way/726188035 ('Acharya Boys Hostel') is not proven identical to official on-campus Acharya Halls of Residence (acharya.ac.in annual packages — never convert to monthly rent).",
+        "reports/ait_priority_listing_reliability_audit.md",
+        "Confirm whether OSM pin maps to an official Acharya Halls of Residence block or a private off-campus PG, and confirm institutional vs open-market eligibility.",
+    ),
+    (
+        367,
+        5,
+        "needs_human_confirmation",
+        "No official website or directory corroboration found for 'Arvind Institute Girls Hostel' (MSPP Colony, way/726099447). Located 903 m from #379 — keep separate.",
+        "reports/ait_priority_listing_reliability_audit.md",
+        "Confirm operating status, street address, signboard name, real rent/deposit/food/policies, and relationship to #379. Do not merge.",
+    ),
+    (
+        379,
+        6,
+        "needs_human_confirmation",
+        "No official website or directory corroboration found for 'Arvind Instititute Girls Hostel' (Achit Nagar, way/726194546; OSM typo 'Instititute'). Located 903 m from #367 — keep separate.",
+        "reports/ait_priority_listing_reliability_audit.md",
+        "Confirm operating status, spelling ('Instititute' vs 'Institute'), street address, pricing/policies, and relationship to #367. Do not merge.",
+    ),
+)
+
+OUTREACH_FIELD_DEFS = (
+    ("girls_only", "Girls-only status"),
+    ("room_wise_rent", "Room-wise rent & sharing options"),
+    ("deposit_refund", "Security deposit & refund conditions"),
+    ("electricity_recurring", "Electricity & recurring charges"),
+    ("food_meals", "Food & meal arrangements"),
+    ("amenities", "Amenities"),
+    ("curfew_visitor", "Curfew & visitor policies"),
+    ("exact_location", "Exact property location"),
+    ("public_contact_consent", "Public contact consent"),
+)
+
 LEGACY_VERIFICATION_MAP = {
     "verified": "physically_verified",
     "owner_provided": "owner_confirmed",
@@ -593,6 +700,50 @@ def init_schema(conn: sqlite3.Connection) -> None:
             FOREIGN KEY (assigned_to_user_id) REFERENCES users(id) ON DELETE SET NULL
         );
 
+        CREATE TABLE IF NOT EXISTS owner_outreach_tracker (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER NOT NULL UNIQUE,
+            is_reference INTEGER NOT NULL DEFAULT 0,
+            outreach_status TEXT NOT NULL DEFAULT 'not_contacted'
+                CHECK(outreach_status IN (
+                    'not_contacted', 'contact_attempted', 'response_received',
+                    'information_received', 'unable_to_verify'
+                )),
+            checklist_json TEXT NOT NULL DEFAULT '{}',
+            confirmation_notes TEXT,
+            source_evidence TEXT,
+            confirmed_at TEXT,
+            responder_name TEXT,
+            responder_role TEXT
+                CHECK(responder_role IS NULL OR responder_role IN ('owner', 'manager', 'warden', 'representative')),
+            updated_by_user_id INTEGER,
+            updated_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE,
+            FOREIGN KEY (updated_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS listing_action_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER NOT NULL UNIQUE,
+            priority_rank INTEGER NOT NULL DEFAULT 10,
+            recommendation TEXT NOT NULL
+                CHECK(recommendation IN (
+                    'candidate_for_removal_review', 'retain_with_warning',
+                    'needs_human_confirmation', 'retain'
+                )),
+            evidence_summary TEXT NOT NULL,
+            source_report TEXT NOT NULL,
+            unresolved_questions TEXT NOT NULL,
+            internal_review_notes TEXT,
+            evidence_references TEXT,
+            updated_by_user_id INTEGER,
+            updated_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE,
+            FOREIGN KEY (updated_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+
         CREATE TABLE IF NOT EXISTS contact_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             pg_id INTEGER NOT NULL,
@@ -1021,6 +1172,49 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     # Ensure new hybrid tables & indexes exist on upgraded DBs
     conn.executescript(
         """
+        CREATE TABLE IF NOT EXISTS owner_outreach_tracker (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER NOT NULL UNIQUE,
+            is_reference INTEGER NOT NULL DEFAULT 0,
+            outreach_status TEXT NOT NULL DEFAULT 'not_contacted'
+                CHECK(outreach_status IN (
+                    'not_contacted', 'contact_attempted', 'response_received',
+                    'information_received', 'unable_to_verify'
+                )),
+            checklist_json TEXT NOT NULL DEFAULT '{}',
+            confirmation_notes TEXT,
+            source_evidence TEXT,
+            confirmed_at TEXT,
+            responder_name TEXT,
+            responder_role TEXT
+                CHECK(responder_role IS NULL OR responder_role IN ('owner', 'manager', 'warden', 'representative')),
+            updated_by_user_id INTEGER,
+            updated_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE,
+            FOREIGN KEY (updated_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS listing_action_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER NOT NULL UNIQUE,
+            priority_rank INTEGER NOT NULL DEFAULT 10,
+            recommendation TEXT NOT NULL
+                CHECK(recommendation IN (
+                    'candidate_for_removal_review', 'retain_with_warning',
+                    'needs_human_confirmation', 'retain'
+                )),
+            evidence_summary TEXT NOT NULL,
+            source_report TEXT NOT NULL,
+            unresolved_questions TEXT NOT NULL,
+            internal_review_notes TEXT,
+            evidence_references TEXT,
+            updated_by_user_id INTEGER,
+            updated_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE,
+            FOREIGN KEY (updated_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
         CREATE INDEX IF NOT EXISTS idx_research_tasks_status ON research_tasks(workflow_status, priority_pilot);
         CREATE INDEX IF NOT EXISTS idx_contact_history_pg ON contact_history(pg_id, contacted_at);
         CREATE INDEX IF NOT EXISTS idx_property_sources_pg ON property_sources(pg_id);
@@ -1028,8 +1222,54 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_update_requests_status ON update_requests(status, pg_id);
         CREATE INDEX IF NOT EXISTS idx_admin_reviews_pg ON admin_reviews(pg_id);
         CREATE INDEX IF NOT EXISTS idx_pgs_submission_ref ON pgs(submission_ref);
+        CREATE INDEX IF NOT EXISTS idx_outreach_tracker_status ON owner_outreach_tracker(outreach_status, is_reference);
+        CREATE TABLE IF NOT EXISTS listing_action_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pg_id INTEGER NOT NULL UNIQUE,
+            priority_rank INTEGER NOT NULL DEFAULT 10,
+            recommendation TEXT NOT NULL
+                CHECK(recommendation IN (
+                    'candidate_for_removal_review', 'retain_with_warning',
+                    'needs_human_confirmation', 'retain'
+                )),
+            evidence_summary TEXT NOT NULL,
+            source_report TEXT NOT NULL,
+            unresolved_questions TEXT NOT NULL,
+            internal_review_notes TEXT,
+            evidence_references TEXT,
+            updated_by_user_id INTEGER,
+            updated_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (pg_id) REFERENCES pgs(id) ON DELETE CASCADE,
+            FOREIGN KEY (updated_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_action_queue_priority ON listing_action_queue(priority_rank, recommendation);
         """
     )
+
+    # Idempotently seed the 6 audit-backed Listing Action Queue items (only if PG exists; never alters pgs)
+    _aq_now = utc_now_iso()
+    for _pg_id, _prio, _rec, _ev, _src_rep, _uq in INITIAL_ACTION_QUEUE_SEED:
+        if conn.execute("SELECT 1 FROM pgs WHERE id = ?", (_pg_id,)).fetchone():
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO listing_action_queue (
+                    pg_id, priority_rank, recommendation, evidence_summary,
+                    source_report, unresolved_questions, updated_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (_pg_id, _prio, _rec, _ev, _src_rep, _uq, _aq_now, _aq_now),
+            )
+
+    # Idempotently add responder columns to existing owner_outreach_tracker tables
+    ot_cols = {r[1] for r in conn.execute("PRAGMA table_info(owner_outreach_tracker)").fetchall()}
+    if "responder_name" not in ot_cols:
+        conn.execute("ALTER TABLE owner_outreach_tracker ADD COLUMN responder_name TEXT")
+    if "responder_role" not in ot_cols:
+        conn.execute(
+            "ALTER TABLE owner_outreach_tracker ADD COLUMN responder_role TEXT "
+            "CHECK(responder_role IS NULL OR responder_role IN ('owner', 'manager', 'warden', 'representative'))"
+        )
 
     # Idempotently backfill research_tasks & property_sources for AIT pilot & pending research leads
     now_iso = utc_now_iso()
@@ -1080,6 +1320,106 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
                 """,
                 (pr["id"], pr["source_name"], src_type, pr["source_url"], pr["created_at"], "Initial imported source record", now_iso),
             )
+
+    # Idempotently seed AIT Girls PG Owner Outreach Tracker (#401 reference + #402-#416)
+    # Never auto-marks anything owner_confirmed and never alters pgs statuses.
+    tracker_rows = conn.execute(
+        """
+        SELECT id, name, official_website, geo_validated, food_included, source_name, source_url
+        FROM pgs
+        WHERE id BETWEEN 401 AND 416
+          AND gender_category = 'girls'
+          AND approval_status = 'pending'
+        ORDER BY id ASC
+        """
+    ).fetchall()
+    for tr in tracker_rows:
+        if conn.execute("SELECT 1 FROM owner_outreach_tracker WHERE pg_id = ?", (tr["id"],)).fetchone():
+            continue
+        is_ref = 1 if tr["id"] == 401 else 0
+        has_official = bool(tr["official_website"])
+        am_cnt = conn.execute("SELECT COUNT(*) FROM pg_amenities WHERE pg_id = ?", (tr["id"],)).fetchone()[0]
+        ps_row = conn.execute(
+            "SELECT advertised_rent_note, notes, source_url FROM property_sources WHERE pg_id = ? ORDER BY id ASC LIMIT 1",
+            (tr["id"],),
+        ).fetchone()
+        adv_note = (ps_row["advertised_rent_note"] or "") if ps_row else ""
+        adv_low = adv_note.lower()
+
+        def _entry(status: str, note: str = "") -> dict[str, str]:
+            return {"status": status, "note": note}
+
+        checklist: dict[str, dict[str, str]] = {
+            "girls_only": _entry(
+                "official_website" if has_official else "directory_claim",
+                "Listed on official website (not owner-confirmed)." if has_official else "Listed in public directory only (needs owner confirmation).",
+            ),
+            "room_wise_rent": _entry("missing", "No official room-wise rents published."),
+            "deposit_refund": _entry("missing", "Security deposit & refund terms undisclosed."),
+            "electricity_recurring": _entry("missing", "Electricity & recurring charges undisclosed."),
+            "food_meals": _entry(
+                "official_website" if (has_official and tr["food_included"] == 1) else "missing",
+                "Official page notes 'Wholesome Meals'; menu/timings/diet undisclosed." if (has_official and tr["food_included"] == 1) else "Food & meal plan undisclosed.",
+            ),
+            "amenities": _entry(
+                "official_website" if (has_official and am_cnt > 0) else "missing",
+                f"{am_cnt} amenities listed on official website (not owner-confirmed)." if (has_official and am_cnt > 0) else "Not confirmed on official source.",
+            ),
+            "curfew_visitor": _entry("missing", "Curfew & visitor policies undisclosed."),
+            "exact_location": _entry(
+                "official_website" if tr["geo_validated"] == 1 else "missing",
+                "Official Google Maps pin recorded (not owner-confirmed)." if tr["geo_validated"] == 1 else "Approximate locality/landmark coordinate only (geo_validated=0).",
+            ),
+            "public_contact_consent": _entry("missing", "No consent to publish phone, WhatsApp, or email."),
+        }
+
+        if tr["id"] == 401:
+            checklist["room_wise_rent"] = _entry(
+                "official_website",
+                "Starting ₹5,500*/bed/month on official page (tier unspecified; no tier-wise breakdown).",
+            )
+        elif not has_official:
+            # Tag third-party directory claims honestly without treating them as official or owner-confirmed
+            if "₹" in adv_note and ("/mo" in adv_low or "tariff" in adv_low):
+                checklist["room_wise_rent"] = _entry(
+                    "directory_claim",
+                    "3rd-party directory advertised figure only (unconfirmed — NOT official price).",
+                )
+            if "deposit" in adv_low:
+                checklist["deposit_refund"] = _entry(
+                    "directory_claim",
+                    "3rd-party directory deposit note only (unconfirmed — confirm written refund terms).",
+                )
+            if "electricity" in adv_low:
+                checklist["electricity_recurring"] = _entry(
+                    "directory_claim",
+                    "3rd-party directory notes electricity extra (unconfirmed).",
+                )
+            if "curfew" in adv_low:
+                checklist["curfew_visitor"] = _entry(
+                    "directory_claim",
+                    "3rd-party directory curfew note only (unconfirmed).",
+                )
+
+        ev = tr["source_url"] or tr["source_name"] or None
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO owner_outreach_tracker (
+                pg_id, is_reference, outreach_status, checklist_json,
+                confirmation_notes, source_evidence, confirmed_at,
+                updated_by_user_id, updated_at, created_at
+            ) VALUES (?, ?, 'not_contacted', ?, ?, ?, NULL, NULL, ?, ?)
+            """,
+            (
+                tr["id"],
+                is_ref,
+                json.dumps(checklist),
+                "Reference record (#401) — status locked; do not edit here." if is_ref else "",
+                ev,
+                now_iso,
+                now_iso,
+            ),
+        )
 
     conn.commit()
 
@@ -1817,6 +2157,7 @@ def hydrate_pg(
     row: sqlite3.Row | dict[str, Any],
     *,
     include_details: bool = False,
+    include_internal_verification: bool = False,
     landmark_lat: float | None = None,
     landmark_lng: float | None = None,
     landmark_name: str | None = None,
@@ -1907,46 +2248,43 @@ def hydrate_pg(
         pg["distance_km"] = None
         pg["distance_from"] = None
 
-    pg["contact_available"] = bool(
-        pg.get("contact_phone")
-        or pg.get("contact_whatsapp")
-        or pg.get("contact_email")
-        or pg.get("official_website")
-    )
-
-    # Pull confirmed contacts strictly from property_contacts (never expose unconfirmed lead numbers publicly!)
+    # Pull confirmed AND explicitly consented contacts strictly from property_contacts
+    # (never expose unconfirmed or unconsented phone, WhatsApp, or email values publicly!)
     confirmed_rows = conn.execute(
-        "SELECT contact_type, value FROM property_contacts WHERE pg_id = ? AND confirmation_status = 'confirmed' ORDER BY id ASC",
+        "SELECT contact_type, value FROM property_contacts WHERE pg_id = ? AND confirmation_status = 'confirmed' AND consent_to_publish = 1 ORDER BY id ASC",
         (pg_id,),
     ).fetchall()
     confirmed_phone = next((r["value"] for r in confirmed_rows if r["contact_type"] == "phone"), None)
     confirmed_wa = next((r["value"] for r in confirmed_rows if r["contact_type"] == "whatsapp"), None)
     confirmed_email = next((r["value"] for r in confirmed_rows if r["contact_type"] == "email"), None)
-    confirmed_web = next((r["value"] for r in confirmed_rows if r["contact_type"] == "website"), None)
+    # Only surface property_contacts websites when both confirmed AND explicitly consented for publication.
+    # Legitimately published pg.official_website links remain preserved unless GOV-A2 changes source-URL policy.
+    confirmed_web_row = conn.execute(
+        "SELECT value FROM property_contacts WHERE pg_id = ? AND contact_type = 'website' AND confirmation_status = 'confirmed' AND consent_to_publish = 1 ORDER BY id ASC LIMIT 1",
+        (pg_id,),
+    ).fetchone()
+    confirmed_web = confirmed_web_row["value"] if confirmed_web_row else None
 
+    if not include_internal_verification:
+        pg["verification_notes"] = None
+
+    pub_consent = bool(pg.get("publish_contact_consent"))
     pg["confirmed_phone"] = confirmed_phone
     pg["confirmed_whatsapp"] = confirmed_wa
     pg["confirmed_email"] = confirmed_email
     pg["confirmed_website"] = confirmed_web or pg.get("official_website")
     pg["has_confirmed_phone"] = bool(confirmed_phone)
     pg["has_confirmed_whatsapp"] = bool(confirmed_wa)
-    # Public contact_phone / contact_whatsapp only exposed when explicitly confirmed!
-    if confirmed_phone:
-        pg["contact_phone"] = confirmed_phone
-        pg["contact_available"] = True
-    elif pg.get("source_name") != "OpenStreetMap (ODbL)":
-        pg["contact_phone"] = None
-    if confirmed_wa:
-        pg["contact_whatsapp"] = confirmed_wa
-        pg["contact_available"] = True
-    elif pg.get("source_name") != "OpenStreetMap (ODbL)":
-        pg["contact_whatsapp"] = None
-
-    # Never leak private unconsented owner phone/email publicly
-    if pg.get("source_name") == "Direct Owner Submission" and not pg.get("publish_contact_consent") and not confirmed_phone:
-        pg["contact_phone"] = None
-        pg["contact_whatsapp"] = None
-        pg["contact_email"] = None
+    # Apply the same explicit publication-consent rule consistently to OSM and non-OSM listings
+    pg["contact_phone"] = confirmed_phone if confirmed_phone else (pg.get("contact_phone") if pub_consent else None)
+    pg["contact_whatsapp"] = confirmed_wa if confirmed_wa else (pg.get("contact_whatsapp") if pub_consent else None)
+    pg["contact_email"] = confirmed_email if confirmed_email else (pg.get("contact_email") if pub_consent else None)
+    pg["contact_available"] = bool(
+        pg.get("contact_phone")
+        or pg.get("contact_whatsapp")
+        or pg.get("contact_email")
+        or pg.get("official_website")
+    )
 
     # Active authorized images from property_images (only owner_submitted or licensed shown publicly)
     auth_imgs = [
@@ -1973,20 +2311,21 @@ def hydrate_pg(
                 (pg_id,),
             ).fetchall()
         ]
-        pg["verification_history"] = [
-            dict(vr)
-            for vr in conn.execute(
-                "SELECT verification_status, method, evidence, admin_notes, created_at FROM verification_records WHERE pg_id = ? ORDER BY id DESC LIMIT 20",
-                (pg_id,),
-            ).fetchall()
-        ]
-        pg["field_verifications"] = [
-            dict(fv)
-            for fv in conn.execute(
-                "SELECT field_name, verified_value, verification_status, method, verified_at, notes FROM field_verifications WHERE pg_id = ? ORDER BY field_name ASC",
-                (pg_id,),
-            ).fetchall()
-        ]
+        if include_internal_verification:
+            pg["verification_history"] = [
+                dict(vr)
+                for vr in conn.execute(
+                    "SELECT verification_status, method, evidence, admin_notes, created_at FROM verification_records WHERE pg_id = ? ORDER BY id DESC LIMIT 20",
+                    (pg_id,),
+                ).fetchall()
+            ]
+            pg["field_verifications"] = [
+                dict(fv)
+                for fv in conn.execute(
+                    "SELECT field_name, verified_value, verification_status, method, verified_at, notes FROM field_verifications WHERE pg_id = ? ORDER BY field_name ASC",
+                    (pg_id,),
+                ).fetchall()
+            ]
         pg["property_sources"] = [
             dict(ps)
             for ps in conn.execute(

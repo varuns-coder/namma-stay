@@ -1844,6 +1844,12 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   border-radius: 14px;
   margin: 1.2rem 0;
 }
+@media (max-width: 680px) {
+  .ait-filter-bar .input,
+  .ait-filter-bar .select {
+    width: 100% !important;
+  }
+}
 .ait-dist-card {
   border: 1px solid #c9e1dc;
   background: #f3faf8;
@@ -1977,10 +1983,38 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   gap: 1.25rem;
 }
 
+.ot-checklist-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+.ot-checklist-row {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr 1.6fr;
+  gap: 0.45rem;
+  align-items: center;
+}
+.ot-checklist-meta {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.85fr;
+  gap: 0.45rem;
+  align-items: center;
+}
+
 @media (max-width: 900px) {
   .wizard-stepper { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .amenity-check-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dossier-grid, .preview-summary-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 680px) {
+  .ot-checklist-row,
+  .ot-checklist-meta {
+    grid-template-columns: 1fr;
+  }
 }
 @media (max-width: 560px) {
   .amenity-check-grid { grid-template-columns: 1fr; }

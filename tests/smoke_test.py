@@ -293,8 +293,9 @@ def run_tests() -> None:
         ct_row = next(c for c in cts2["items"] if c["pg_id"] == pg2_id and c["contact_type"] == "phone")
         st, _ = admin_c.req("PATCH", f"/api/admin/contacts/{ct_row['id']}", {"confirmation_status": "confirmed"})
         assert st == 200
+        # F4: confirmed WITHOUT explicit consent_to_publish must still stay private publicly
         st, pub_after = guest.req("GET", f"/api/pgs/{pg2_id}")
-        assert st == 200 and pub_after["item"]["has_confirmed_phone"] is True and pub_after["item"]["confirmed_phone"] == "+919876500001"
+        assert st == 200 and pub_after["item"]["has_confirmed_phone"] is False and pub_after["item"]["confirmed_phone"] is None and pub_after["item"]["contact_phone"] is None
 
         # Merge duplicate pg2 into new_id
         st, merged = admin_c.req("POST", "/api/admin/pgs/merge", {"source_pg_id": pg2_id, "target_pg_id": new_id})

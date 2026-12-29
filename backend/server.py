@@ -29,8 +29,15 @@ from typing import Any
 # and direct execution (python backend/server.py).
 try:
     from .db import (
+        ACTION_QUEUE_RECOMMENDATION_LABELS,
+        ACTION_QUEUE_RECOMMENDATIONS,
         APPROVAL_STATUSES,
         BASE_DIR,
+        OUTREACH_EVIDENCE_STATUSES,
+        OUTREACH_FIELD_DEFS,
+        OUTREACH_RESPONDER_ROLES,
+        OUTREACH_SOURCE_TYPES,
+        OUTREACH_STATUSES,
         OWNER_CONFIRMATION_STATUSES,
         RESEARCH_WORKFLOW_STATUSES,
         SOURCE_TYPES,
@@ -72,8 +79,15 @@ try:
     )
 except ImportError:
     from db import (
+        ACTION_QUEUE_RECOMMENDATION_LABELS,
+        ACTION_QUEUE_RECOMMENDATIONS,
         APPROVAL_STATUSES,
         BASE_DIR,
+        OUTREACH_EVIDENCE_STATUSES,
+        OUTREACH_FIELD_DEFS,
+        OUTREACH_RESPONDER_ROLES,
+        OUTREACH_SOURCE_TYPES,
+        OUTREACH_STATUSES,
         OWNER_CONFIRMATION_STATUSES,
         RESEARCH_WORKFLOW_STATUSES,
         SOURCE_TYPES,
@@ -708,7 +722,8 @@ def run_assistant(
                 lines.append(f"- Source: **{pg.get('source_name') or 'Not disclosed'}**")
                 if pg.get("source_url"):
                     lines.append(f"- Source URL: {pg['source_url']}")
-                lines.append(f"- Notes: {pg['verification_notes'] or 'Not disclosed'}")
+                if pg.get("verification_notes"):
+                    lines.append(f"- Notes: {pg['verification_notes']}")
                 lines.append(f"- Last updated: {pg['last_updated_at'][:10]}")
                 lines.append(f"- Address: {pg['address'] or 'Not disclosed'}")
                 if not pg["contact_available"]:
@@ -1750,7 +1765,7 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             sql = """
                 SELECT rt.*, p.name, p.slug, p.locality, p.address, p.gender_category, p.lat, p.lng,
                        p.distance_from_ait_km, p.near_ait, p.verification_status, p.approval_status,
-                       p.source_name, p.source_url, p.official_website, p.contact_phone, p.last_updated_at
+                       p.source_name, p.source_url, p.official_website, p.last_updated_at
                 FROM research_tasks rt
                 JOIN pgs p ON p.id = rt.pg_id
                 WHERE 1=1
@@ -1761,6 +1776,10 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             if wf and wf in RESEARCH_WORKFLOW_STATUSES:
                 sql += " AND rt.workflow_status = ?"
                 args.append(wf)
+            # F7: Researchers see only their own assigned tasks plus unassigned backlog; Admin keeps full oversight
+            if user["role"] != "admin":
+                sql += " AND (rt.assigned_to_user_id = ? OR rt.assigned_to_user_id IS NULL)"
+                args.append(user["id"])
             sql += " ORDER BY CASE WHEN rt.priority_pilot='ait' THEN 0 ELSE 1 END, COALESCE(p.distance_from_ait_km, 999) ASC, rt.updated_at DESC"
             items = []
             for r in conn.execute(sql, args).fetchall():
@@ -1769,9 +1788,27 @@ class NammaStayHandler(BaseHTTPRequestHandler):
                     blob = f"{d.get('name','')} {d.get('locality','')} {d.get('address','')} {d.get('research_notes','')}".lower()
                     if q not in blob:
                         continue
-                cts = [dict(c) for c in conn.execute("SELECT id, contact_type, value, confirmation_status, label FROM property_contacts WHERE pg_id = ?", (d["pg_id"],)).fetchall()]
-                last_ch = conn.execute("SELECT contacted_at, outcome, contacted_role, follow_up_date, response_summary FROM contact_history WHERE pg_id = ? ORDER BY id DESC LIMIT 1", (d["pg_id"],)).fetchone()
-                d["contacts"] = cts
+                # F2: return count/status/type metadata only — never raw contact values or notes
+                ct_rows = conn.execute(
+                    "SELECT contact_type, confirmation_status FROM property_contacts WHERE pg_id = ?",
+                    (d["pg_id"],),
+                ).fetchall()
+                status_counts: dict[str, int] = {"unconfirmed": 0, "confirmed": 0, "rejected": 0}
+                type_counts: dict[str, int] = {"phone": 0, "whatsapp": 0, "email": 0, "website": 0}
+                for c in ct_rows:
+                    st_c = c["confirmation_status"]
+                    if st_c in status_counts:
+                        status_counts[st_c] += 1
+                    ty_c = c["contact_type"]
+                    if ty_c in type_counts:
+                        type_counts[ty_c] += 1
+                last_ch = conn.execute(
+                    "SELECT contacted_at, outcome, contacted_role, follow_up_date FROM contact_history WHERE pg_id = ? ORDER BY id DESC LIMIT 1",
+                    (d["pg_id"],),
+                ).fetchone()
+                d["contact_count"] = len(ct_rows)
+                d["contact_status_counts"] = status_counts
+                d["contact_type_counts"] = type_counts
                 d["last_contact"] = dict(last_ch) if last_ch else None
                 d["contact_attempt_count"] = conn.execute("SELECT COUNT(*) FROM contact_history WHERE pg_id = ?", (d["pg_id"],)).fetchone()[0]
                 d["missing_fields"] = json.loads(d.pop("missing_fields_json", "[]") or "[]")
@@ -1780,25 +1817,207 @@ class NammaStayHandler(BaseHTTPRequestHandler):
 
         m_res_pg = re.fullmatch(r"/api/research/pgs/(\d+)", path)
         if m_res_pg:
-            if not self.require_auth(conn, roles=("research", "admin")):
+            u = self.require_auth(conn, roles=("research", "admin"))
+            if not u:
                 return
             pg_id = int(m_res_pg.group(1))
             row = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
             if not row:
                 return self.send_json({"error": "Listing not found."}, 404)
-            pg = hydrate_pg(conn, row, include_details=True)
-            task = conn.execute("SELECT * FROM research_tasks WHERE pg_id = ?", (pg_id,)).fetchone()
-            contacts = [dict(c) for c in conn.execute("SELECT * FROM property_contacts WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()]
-            history = [dict(h) for h in conn.execute("SELECT ch.*, u.name AS actor_name FROM contact_history ch LEFT JOIN users u ON u.id = ch.actor_user_id WHERE ch.pg_id = ? ORDER BY ch.id DESC", (pg_id,)).fetchall()]
+            # Enforce task-assignment scoping for research users (matching F7 unassigned-backlog policy).
+            # Schema has UNIQUE(pg_id) on research_tasks; fetchall() defends safely if multiple rows ever exist.
+            task_rows = conn.execute("SELECT * FROM research_tasks WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()
+            if u["role"] != "admin":
+                if not task_rows:
+                    return self.send_json({"error": "You are not authorized to preview this listing (no research task assigned)."}, 403)
+                assigned_ids = {r["assigned_to_user_id"] for r in task_rows}
+                # Allow if explicitly assigned to this researcher, OR solely unassigned backlog (no other assignee).
+                if u["id"] not in assigned_ids:
+                    if any(aid is not None for aid in assigned_ids):
+                        return self.send_json({"error": "This listing is assigned to another researcher."}, 403)
+            task = task_rows[0] if task_rows else None
+            if u["role"] != "admin" and len(task_rows) > 1:
+                own_task = next((r for r in task_rows if r["assigned_to_user_id"] == u["id"]), None)
+                if own_task is not None:
+                    task = own_task
+            pg = hydrate_pg(conn, row, include_details=True, include_internal_verification=True)
+            # F3: Strip all inline & confirmed contact values server-side (never rely on JS masking)
+            for _cf in (
+                "contact_phone", "contact_whatsapp", "contact_email",
+                "confirmed_phone", "confirmed_whatsapp", "confirmed_email",
+            ):
+                pg[_cf] = None
+            pg["has_confirmed_phone"] = False
+            pg["has_confirmed_whatsapp"] = False
+            pg["contact_available"] = bool(pg.get("official_website"))
+            contact_summary = [
+                dict(c) for c in conn.execute(
+                    "SELECT id, contact_type, confirmation_status, is_public_business, consent_to_publish FROM property_contacts WHERE pg_id = ? ORDER BY id DESC",
+                    (pg_id,),
+                ).fetchall()
+            ]
+            history_summary = [
+                dict(h) for h in conn.execute(
+                    "SELECT ch.id, ch.channel, ch.contacted_role, ch.outcome, ch.follow_up_date, ch.contacted_at, u.name AS actor_name FROM contact_history ch LEFT JOIN users u ON u.id = ch.actor_user_id WHERE ch.pg_id = ? ORDER BY ch.id DESC",
+                    (pg_id,),
+                ).fetchall()
+            ]
             sources = [dict(s) for s in conn.execute("SELECT * FROM property_sources WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()]
             images = [dict(im) for im in conn.execute("SELECT * FROM property_images WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()]
             return self.send_json({
                 "pg": pg,
                 "task": dict(task) if task else None,
-                "contacts": contacts,
-                "contact_history": history,
+                "contact_count": len(contact_summary),
+                "contact_summary": contact_summary,
+                "contact_history_count": len(history_summary),
+                "contact_history": history_summary,
                 "sources": sources,
                 "images": images,
+            })
+
+        if path == "/api/research/outreach-tracker":
+            if not self.require_auth(conn, roles=("research", "admin")):
+                return
+            status_f = (params.get("status", [""])[0] or "").strip().lower()
+            sql = """
+                SELECT ot.*, p.name, p.slug, p.locality, p.postal_code, p.address,
+                       p.distance_from_ait_km, p.geo_validated, p.geo_validation_note,
+                       p.verification_status, p.approval_status, p.owner_confirmation_status,
+                       p.official_website, p.source_name, p.source_url,
+                       u.name AS updated_by_name
+                FROM owner_outreach_tracker ot
+                JOIN pgs p ON p.id = ot.pg_id
+                LEFT JOIN users u ON u.id = ot.updated_by_user_id
+                WHERE 1=1
+            """
+            args_ot: list[Any] = []
+            if status_f and status_f in OUTREACH_STATUSES:
+                sql += " AND ot.outreach_status = ?"
+                args_ot.append(status_f)
+            sql += " ORDER BY ot.is_reference DESC, ot.pg_id ASC"
+            items_ot = []
+            by_outreach: dict[str, int] = {s: 0 for s in OUTREACH_STATUSES}
+            totals = {"owner_confirmed": 0, "official_website": 0, "directory_claim": 0, "missing": 0}
+            tracked_count = 0
+            ref_count = 0
+            for r in conn.execute(sql, args_ot).fetchall():
+                d = dict(r)
+                raw_cl = json.loads(d.pop("checklist_json", "{}") or "{}")
+                cl: dict[str, dict[str, Any]] = {}
+                counts = {"owner_confirmed": 0, "official_website": 0, "directory_claim": 0, "missing": 0}
+                for key, _label in OUTREACH_FIELD_DEFS:
+                    ent = raw_cl.get(key) if isinstance(raw_cl.get(key), dict) else {}
+                    st = ent.get("status") if ent.get("status") in OUTREACH_EVIDENCE_STATUSES else "missing"
+                    raw_dt = ent.get("confirmed_at")
+                    f_dt = str(raw_dt).strip() if isinstance(raw_dt, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_dt.strip()) else None
+                    raw_src = ent.get("source")
+                    if isinstance(raw_src, dict) and raw_src.get("type") in OUTREACH_SOURCE_TYPES and str(raw_src.get("reference") or "").strip():
+                        f_src: dict[str, Any] | None = {
+                            "type": raw_src["type"],
+                            "reference": str(raw_src["reference"]).strip()[:300],
+                            "recorded_at": raw_src.get("recorded_at") or None,
+                        }
+                    else:
+                        f_src = None
+                    cl[key] = {
+                        "status": st,
+                        "note": str(ent.get("note") or "")[:300],
+                        "confirmed_at": f_dt,
+                        "source": f_src,
+                    }
+                    counts[st] += 1
+                total_fields = len(OUTREACH_FIELD_DEFS)
+                d["is_reference"] = bool(d.get("is_reference"))
+                d["geo_validated"] = bool(d.get("geo_validated"))
+                d["responder_name"] = d.get("responder_name") or None
+                d["responder_role"] = d.get("responder_role") if d.get("responder_role") in OUTREACH_RESPONDER_ROLES else None
+                d["checklist"] = cl
+                d["counts"] = counts
+                d["owner_confirmed_count"] = counts["owner_confirmed"]
+                d["total_fields"] = total_fields
+                d["completion_pct"] = round(counts["owner_confirmed"] * 100 / total_fields) if total_fields else 0
+                # Never expose raw phone/WhatsApp/email values in the tracker payload
+                d["protected_contact_count"] = conn.execute(
+                    "SELECT COUNT(*) FROM property_contacts WHERE pg_id = ?", (d["pg_id"],)
+                ).fetchone()[0]
+                d["has_protected_consent"] = False
+                items_ot.append(d)
+                if d["is_reference"]:
+                    ref_count += 1
+                else:
+                    tracked_count += 1
+                    by_outreach[d["outreach_status"]] = by_outreach.get(d["outreach_status"], 0) + 1
+                    for k in totals:
+                        totals[k] += counts[k]
+            return self.send_json({
+                "items": items_ot,
+                "field_defs": [{"key": k, "label": lbl} for k, lbl in OUTREACH_FIELD_DEFS],
+                "outreach_statuses": list(OUTREACH_STATUSES),
+                "evidence_statuses": list(OUTREACH_EVIDENCE_STATUSES),
+                "source_types": list(OUTREACH_SOURCE_TYPES),
+                "responder_roles": list(OUTREACH_RESPONDER_ROLES),
+                "summary": {
+                    "tracked_count": tracked_count,
+                    "reference_count": ref_count,
+                    "by_outreach_status": by_outreach,
+                    "field_totals": totals,
+                    "possible_fields_total": tracked_count * len(OUTREACH_FIELD_DEFS),
+                },
+            })
+
+        # Research Team: Read-only Listing Action Queue (research recommendations ≠ live PG statuses)
+        if path == "/api/research/action-queue":
+            u = self.require_auth(conn, roles=("research", "admin"))
+            if not u:
+                return
+            rec_filter = (params.get("recommendation", [""])[0] or "").strip().lower()
+            sql = """
+                SELECT aq.id, aq.pg_id, aq.priority_rank, aq.recommendation,
+                       aq.evidence_summary, aq.source_report, aq.unresolved_questions,
+                       aq.internal_review_notes, aq.evidence_references,
+                       aq.updated_by_user_id, aq.updated_at, aq.created_at,
+                       p.name, p.locality, p.distance_from_ait_km, p.geo_validated,
+                       p.approval_status AS actual_approval_status,
+                       p.verification_status AS actual_verification_status,
+                       p.owner_confirmation_status AS actual_owner_confirmation_status,
+                       p.source_name,
+                       rt.assigned_to_user_id,
+                       u2.name AS updated_by_name
+                FROM listing_action_queue aq
+                JOIN pgs p ON p.id = aq.pg_id
+                LEFT JOIN research_tasks rt ON rt.pg_id = aq.pg_id
+                LEFT JOIN users u2 ON u2.id = aq.updated_by_user_id
+                WHERE 1=1
+            """
+            args: list[Any] = []
+            if u["role"] != "admin":
+                sql += " AND rt.id IS NOT NULL AND (rt.assigned_to_user_id = ? OR rt.assigned_to_user_id IS NULL)"
+                args.append(u["id"])
+            if rec_filter and rec_filter in ACTION_QUEUE_RECOMMENDATIONS:
+                sql += " AND aq.recommendation = ?"
+                args.append(rec_filter)
+            sql += " ORDER BY aq.priority_rank ASC, aq.pg_id ASC"
+            items_aq = []
+            for r in conn.execute(sql, args).fetchall():
+                d = dict(r)
+                d["recommendation_label"] = ACTION_QUEUE_RECOMMENDATION_LABELS.get(d["recommendation"], d["recommendation"])
+                d["geo_validated"] = bool(d.get("geo_validated"))
+                # Explicitly expose zero private contact data
+                d["protected_contact_count"] = conn.execute(
+                    "SELECT COUNT(*) FROM property_contacts WHERE pg_id = ?", (d["pg_id"],)
+                ).fetchone()[0]
+                items_aq.append(d)
+            by_rec = {k: 0 for k in ACTION_QUEUE_RECOMMENDATIONS}
+            for it in items_aq:
+                by_rec[it["recommendation"]] = by_rec.get(it["recommendation"], 0) + 1
+            return self.send_json({
+                "items": items_aq,
+                "recommendations": [
+                    {"key": k, "label": ACTION_QUEUE_RECOMMENDATION_LABELS[k]}
+                    for k in ACTION_QUEUE_RECOMMENDATIONS
+                ],
+                "summary": {"total": len(items_aq), "by_recommendation": by_rec},
+                "governance_notice": "Recommendations are internal research flags only. This queue cannot approve, reject, remove, publish, verify, or modify any property record.",
             })
 
         if path == "/api/admin/overview":
@@ -1854,6 +2073,20 @@ class NammaStayHandler(BaseHTTPRequestHandler):
         if path == "/api/admin/duplicates":
             if not self.require_auth(conn, roles=("admin",)):
                 return
+
+            def _dup_contact_meta(pg_id: int, has_inline_phone: bool) -> dict[str, Any]:
+                cts = conn.execute(
+                    "SELECT contact_type, confirmation_status, consent_to_publish FROM property_contacts WHERE pg_id = ?",
+                    (pg_id,),
+                ).fetchall()
+                return {
+                    "has_contact_phone": has_inline_phone or any(c["contact_type"] == "phone" for c in cts),
+                    "contact_count": len(cts),
+                    "confirmed_count": sum(1 for c in cts if c["confirmation_status"] == "confirmed"),
+                    "consented_count": sum(1 for c in cts if c["consent_to_publish"]),
+                    "contact_types": sorted({c["contact_type"] for c in cts}),
+                }
+
             active = [dict(r) for r in conn.execute("SELECT id, name, locality, lat, lng, contact_phone, approval_status, source_name FROM pgs WHERE approval_status != 'deactivated' ORDER BY id ASC").fetchall()]
             pairs = []
             for i in range(len(active)):
@@ -1865,7 +2098,12 @@ class NammaStayHandler(BaseHTTPRequestHandler):
                         continue
                     dup, reason = is_likely_duplicate(a["name"], a["lat"], a["lng"], a.get("contact_phone"), b)
                     if dup:
-                        pairs.append({"a": a, "b": b, "reason": reason})
+                        # F5: omit raw contact_phone from duplicate-pair JSON; expose non-sensitive indicators only
+                        a_pub = {k: v for k, v in a.items() if k != "contact_phone"}
+                        b_pub = {k: v for k, v in b.items() if k != "contact_phone"}
+                        a_pub["contact_meta"] = _dup_contact_meta(a["id"], bool(a.get("contact_phone")))
+                        b_pub["contact_meta"] = _dup_contact_meta(b["id"], bool(b.get("contact_phone")))
+                        pairs.append({"a": a_pub, "b": b_pub, "reason": reason})
                         if len(pairs) >= 40:
                             break
             return self.send_json({"pairs": pairs})
@@ -1878,7 +2116,7 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             row = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
             if not row:
                 return self.send_json({"error": "Listing not found."}, 404)
-            pg = hydrate_pg(conn, row, include_details=True)
+            pg = hydrate_pg(conn, row, include_details=True, include_internal_verification=True)
             contacts = [dict(c) for c in conn.execute("SELECT * FROM property_contacts WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()]
             sources = [dict(s) for s in conn.execute("SELECT * FROM property_sources WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()]
             images = [dict(im) for im in conn.execute("SELECT * FROM property_images WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()]
@@ -1887,13 +2125,25 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             subs = [dict(s) for s in conn.execute("SELECT * FROM owner_submissions WHERE pg_id = ? ORDER BY id DESC", (pg_id,)).fetchall()]
             reviews = [dict(rv) for rv in conn.execute("SELECT ar.*, u.name AS reviewer_name FROM admin_reviews ar LEFT JOIN users u ON u.id = ar.reviewer_user_id WHERE ar.pg_id = ? ORDER BY ar.id DESC", (pg_id,)).fetchall()]
             task = conn.execute("SELECT * FROM research_tasks WHERE pg_id = ?", (pg_id,)).fetchone()
-            # Potential duplicates
+            # Potential duplicates (F5: strip raw contact_phone; expose non-sensitive indicators only)
             dups = []
             for ex in conn.execute("SELECT id, name, locality, lat, lng, contact_phone, approval_status FROM pgs WHERE id != ? AND approval_status != 'deactivated'", (pg_id,)).fetchall():
                 exd = dict(ex)
                 is_dup, reason = is_likely_duplicate(row["name"], row["lat"], row["lng"], row["contact_phone"], exd)
                 if is_dup:
-                    dups.append({**exd, "reason": reason})
+                    cts_d = conn.execute(
+                        "SELECT contact_type, confirmation_status, consent_to_publish FROM property_contacts WHERE pg_id = ?",
+                        (exd["id"],),
+                    ).fetchall()
+                    ex_pub = {k: v for k, v in exd.items() if k != "contact_phone"}
+                    ex_pub["contact_meta"] = {
+                        "has_contact_phone": bool(exd.get("contact_phone")) or any(c["contact_type"] == "phone" for c in cts_d),
+                        "contact_count": len(cts_d),
+                        "confirmed_count": sum(1 for c in cts_d if c["confirmation_status"] == "confirmed"),
+                        "consented_count": sum(1 for c in cts_d if c["consent_to_publish"]),
+                        "contact_types": sorted({c["contact_type"] for c in cts_d}),
+                    }
+                    dups.append({**ex_pub, "reason": reason})
             return self.send_json({
                 "pg": pg,
                 "task": dict(task) if task else None,
@@ -1958,7 +2208,7 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             if not self.require_auth(conn, roles=("admin",)):
                 return
             rows = conn.execute("SELECT * FROM pgs ORDER BY CASE approval_status WHEN 'pending' THEN 0 ELSE 1 END, last_updated_at DESC").fetchall()
-            return self.send_json({"items": [hydrate_pg(conn, r) for r in rows]})
+            return self.send_json({"items": [hydrate_pg(conn, r, include_internal_verification=True) for r in rows]})
 
         if path == "/api/admin/users":
             if not self.require_auth(conn, roles=("admin",)):
@@ -2639,6 +2889,13 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             pg_id = int(m_res_ct.group(1))
             if not conn.execute("SELECT 1 FROM pgs WHERE id = ?", (pg_id,)).fetchone():
                 return self.send_json({"error": "Listing not found."}, 404)
+            # F7: Enforce read-only reference lock (e.g. #401) and task ownership for research users
+            ref_row = conn.execute("SELECT is_reference FROM owner_outreach_tracker WHERE pg_id = ?", (pg_id,)).fetchone()
+            if ref_row and ref_row["is_reference"]:
+                return self.send_json({"error": "Reference record #401 is read-only and cannot receive contact attempts."}, 403)
+            rt_row = conn.execute("SELECT assigned_to_user_id FROM research_tasks WHERE pg_id = ?", (pg_id,)).fetchone()
+            if u["role"] != "admin" and rt_row and rt_row["assigned_to_user_id"] is not None and rt_row["assigned_to_user_id"] != u["id"]:
+                return self.send_json({"error": "This research task is assigned to another researcher."}, 403)
             channel = data.get("channel") if data.get("channel") in ("phone", "whatsapp", "email", "in_person", "website") else "phone"
             role_c = data.get("contacted_role") if data.get("contacted_role") in ("owner", "manager", "warden", "representative", "unknown") else "unknown"
             outcome = data.get("outcome") if data.get("outcome") in ("reached", "no_answer", "invalid_number", "owner_responded", "callback_requested") else "no_answer"
@@ -2868,6 +3125,15 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             existing = conn.execute("SELECT * FROM research_tasks WHERE id = ?", (task_id,)).fetchone()
             if not existing:
                 return self.send_json({"error": "Research task not found."}, 404)
+            # F7: Enforce read-only reference lock (e.g. #401) and researcher task ownership
+            ref_row = conn.execute("SELECT is_reference FROM owner_outreach_tracker WHERE pg_id = ?", (existing["pg_id"],)).fetchone()
+            if ref_row and ref_row["is_reference"]:
+                return self.send_json({"error": "Reference record #401 is read-only and cannot be modified."}, 403)
+            if u["role"] != "admin" and existing["assigned_to_user_id"] is not None and existing["assigned_to_user_id"] != u["id"]:
+                return self.send_json({"error": "This research task is assigned to another researcher."}, 403)
+            req_assignee = safe_int(data.get("assigned_to_user_id"))
+            if u["role"] != "admin" and req_assignee is not None and req_assignee != u["id"]:
+                return self.send_json({"error": "Only administrators can reassign research tasks to another user."}, 403)
             new_wf = data.get("workflow_status", existing["workflow_status"])
             if new_wf not in RESEARCH_WORKFLOW_STATUSES:
                 return self.send_json({"error": f"Invalid workflow_status. Must be one of {RESEARCH_WORKFLOW_STATUSES}."}, 400)
@@ -2887,7 +3153,7 @@ class NammaStayHandler(BaseHTTPRequestHandler):
                     data.get("research_notes", existing["research_notes"]),
                     missing_json,
                     data.get("follow_up_date", existing["follow_up_date"]),
-                    safe_int(data.get("assigned_to_user_id")),
+                    req_assignee,
                     now,
                     task_id,
                 ),
@@ -2898,6 +3164,290 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             conn.commit()
             updated = conn.execute("SELECT * FROM research_tasks WHERE id = ?", (task_id,)).fetchone()
             return self.send_json({"item": dict(updated), "message": f"Task moved to {new_wf}."})
+
+        # Research Team: Update AIT Girls PG Owner Outreach Tracker (never alters pgs status or contacts)
+        m_ot = re.fullmatch(r"/api/research/outreach-tracker/(\d+)", path)
+        if m_ot:
+            u = self.require_auth(conn, roles=("research", "admin"))
+            if not u:
+                return
+            pg_id = int(m_ot.group(1))
+            existing = conn.execute("SELECT * FROM owner_outreach_tracker WHERE pg_id = ?", (pg_id,)).fetchone()
+            if not existing:
+                return self.send_json({"error": "Outreach tracker record not found."}, 404)
+            if existing["is_reference"]:
+                return self.send_json({"error": "Reference record #401 cannot be modified from the Outreach Tracker."}, 403)
+            new_status = data.get("outreach_status", existing["outreach_status"])
+            if new_status not in OUTREACH_STATUSES:
+                return self.send_json({"error": f"Invalid outreach_status. Must be one of {OUTREACH_STATUSES}."}, 400)
+
+            def _validate_iso_date(val: Any, label: str) -> tuple[str | None, str | None]:
+                if val in (None, ""):
+                    return None, None
+                s = str(val).strip()
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+                    return None, f"{label} must be a valid YYYY-MM-DD date or empty."
+                try:
+                    datetime.strptime(s, "%Y-%m-%d")
+                except ValueError:
+                    return None, f"{label} must be a valid calendar date (YYYY-MM-DD)."
+                return s, None
+
+            # Responder identity & role (role is reported by responder — NOT independently verified)
+            raw_resp_name = data.get("responder_name", existing["responder_name"])
+            if raw_resp_name in (None, ""):
+                resp_name = None
+            else:
+                resp_name = str(raw_resp_name).strip()
+                if len(resp_name) > 120:
+                    return self.send_json({"error": "responder_name must be 120 characters or fewer."}, 400)
+                if not resp_name:
+                    resp_name = None
+
+            raw_resp_role = data.get("responder_role", existing["responder_role"])
+            if raw_resp_role in (None, ""):
+                resp_role = None
+            else:
+                resp_role = str(raw_resp_role).strip().lower()
+                if resp_role not in OUTREACH_RESPONDER_ROLES:
+                    return self.send_json({"error": f"Invalid responder_role. Must be one of {OUTREACH_RESPONDER_ROLES} or empty."}, 400)
+
+            # Record-level confirmation fields
+            raw_conf_notes = data.get("confirmation_notes", existing["confirmation_notes"] or "")
+            conf_notes = str(raw_conf_notes or "").strip()
+            if len(conf_notes) > 2000:
+                return self.send_json({"error": "confirmation_notes must be 2000 characters or fewer."}, 400)
+            raw_src_ev = data.get("source_evidence", existing["source_evidence"])
+            if raw_src_ev in (None, ""):
+                src_ev = None
+            else:
+                src_ev = str(raw_src_ev).strip()
+                if len(src_ev) > 500:
+                    return self.send_json({"error": "source_evidence must be 500 characters or fewer."}, 400)
+                if not src_ev:
+                    src_ev = None
+            conf_at, dt_err = _validate_iso_date(data.get("confirmed_at", existing["confirmed_at"]), "confirmed_at")
+            if dt_err:
+                return self.send_json({"error": dt_err}, 400)
+
+            now = utc_now_iso()
+            old_cl = json.loads(existing["checklist_json"] or "{}")
+            in_cl = data.get("checklist") if isinstance(data.get("checklist"), dict) else {}
+            new_cl: dict[str, dict[str, Any]] = {}
+            field_diffs: dict[str, dict[str, Any]] = {}
+
+            for key, label in OUTREACH_FIELD_DEFS:
+                prev_raw = old_cl.get(key) if isinstance(old_cl.get(key), dict) else {}
+                prev_st = prev_raw.get("status") if prev_raw.get("status") in OUTREACH_EVIDENCE_STATUSES else "missing"
+                prev_note = str(prev_raw.get("note") or "").strip()[:300]
+                prev_dt_raw = prev_raw.get("confirmed_at")
+                prev_dt = str(prev_dt_raw).strip() if isinstance(prev_dt_raw, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", prev_dt_raw.strip()) else None
+                prev_src_raw = prev_raw.get("source")
+                if isinstance(prev_src_raw, dict) and prev_src_raw.get("type") in OUTREACH_SOURCE_TYPES and str(prev_src_raw.get("reference") or "").strip():
+                    prev_src: dict[str, Any] | None = {
+                        "type": prev_src_raw["type"],
+                        "reference": str(prev_src_raw["reference"]).strip()[:300],
+                        "recorded_at": prev_src_raw.get("recorded_at") or None,
+                    }
+                else:
+                    prev_src = None
+
+                inc = in_cl.get(key) if isinstance(in_cl.get(key), dict) else None
+                if inc is not None:
+                    st = inc.get("status", prev_st)
+                    if st not in OUTREACH_EVIDENCE_STATUSES:
+                        return self.send_json({"error": f"Invalid evidence status '{st}' for field '{key}'."}, 400)
+                    raw_note = inc.get("note", prev_note)
+                    note = str(raw_note or "").strip()
+                    if len(note) > 300:
+                        return self.send_json({"error": f"Note for '{label}' must be 300 characters or fewer."}, 400)
+                    f_dt, f_dt_err = _validate_iso_date(inc.get("confirmed_at", prev_dt), f"{label} confirmed_at")
+                    if f_dt_err:
+                        return self.send_json({"error": f_dt_err}, 400)
+                    if "source" in inc:
+                        raw_src = inc.get("source")
+                        if raw_src is None or raw_src == {}:
+                            f_src = None
+                        elif not isinstance(raw_src, dict):
+                            return self.send_json({"error": f"Source for '{label}' must be an object or null."}, 400)
+                        else:
+                            s_type = str(raw_src.get("type") or "").strip()
+                            s_ref = str(raw_src.get("reference") or "").strip()
+                            if not s_type and not s_ref:
+                                f_src = None
+                            else:
+                                if s_type not in OUTREACH_SOURCE_TYPES:
+                                    return self.send_json({"error": f"Invalid source type '{s_type}' for '{label}'. Must be one of {OUTREACH_SOURCE_TYPES}."}, 400)
+                                if not s_ref:
+                                    return self.send_json({"error": f"Source reference is required when source type is set for '{label}'."}, 400)
+                                if len(s_ref) > 300:
+                                    return self.send_json({"error": f"Source reference for '{label}' must be 300 characters or fewer."}, 400)
+                                rec_at = prev_src["recorded_at"] if (prev_src and prev_src["type"] == s_type and prev_src["reference"] == s_ref and prev_src.get("recorded_at")) else now
+                                f_src = {"type": s_type, "reference": s_ref, "recorded_at": rec_at}
+                    else:
+                        f_src = prev_src
+                else:
+                    st, note, f_dt, f_src = prev_st, prev_note, prev_dt, prev_src
+
+                # An owner_confirmed field requires its own confirmation date and structured source evidence
+                if st == "owner_confirmed" and (not f_dt or not f_src or not f_src.get("type") or not f_src.get("reference")):
+                    return self.send_json({
+                        "error": f"'{label}' cannot be marked owner_confirmed without its own confirmation date (YYYY-MM-DD) and source evidence (type and reference)."
+                    }, 400)
+
+                prev_src_type = prev_src["type"] if prev_src else None
+                new_src_type = f_src["type"] if f_src else None
+                prev_src_ref = prev_src["reference"] if prev_src else None
+                new_src_ref = f_src["reference"] if f_src else None
+                prev_src_cmp = (prev_src_type, prev_src_ref) if prev_src else None
+                new_src_cmp = (new_src_type, new_src_ref) if f_src else None
+                retain_ack = bool(inc is not None and inc.get("retain_evidence_ack") is True)
+                evidence_unchanged = (f_dt == prev_dt and new_src_cmp == prev_src_cmp)
+
+                # Prevent silently leaving stale evidence on a revised owner_confirmed claim
+                retained_ack_used = False
+                if prev_st == "owner_confirmed" and st == "owner_confirmed" and note != prev_note and evidence_unchanged:
+                    if not retain_ack:
+                        return self.send_json({
+                            "error": f"'{label}' is already owner_confirmed and its note changed without updating the confirmation date or source. Either provide new evidence or explicitly acknowledge retaining the existing evidence (retain_evidence_ack: true).",
+                            "field": key,
+                            "requires_evidence_ack": True,
+                        }, 400)
+                    retained_ack_used = True
+
+                new_cl[key] = {"status": st, "note": note, "confirmed_at": f_dt, "source": f_src}
+
+                # Compute compact non-PII field-level audit diff (never dump full checklist, note text, or source.reference)
+                f_diff: dict[str, Any] = {}
+                if st != prev_st:
+                    f_diff["status"] = {"from": prev_st, "to": st}
+                if note != prev_note:
+                    f_diff["note_changed"] = True
+                if f_dt != prev_dt:
+                    f_diff["confirmed_at"] = {"from": prev_dt, "to": f_dt}
+                if new_src_type != prev_src_type:
+                    f_diff["source_type"] = {"from": prev_src_type, "to": new_src_type}
+                if new_src_ref != prev_src_ref:
+                    f_diff["source_reference_changed"] = True
+                if retained_ack_used:
+                    f_diff["evidence_retention_acknowledged"] = True
+                if f_diff:
+                    field_diffs[key] = f_diff
+
+            audit_diff: dict[str, Any] = {"pg_id": pg_id}
+            if new_status != existing["outreach_status"]:
+                audit_diff["outreach_status"] = {"from": existing["outreach_status"], "to": new_status}
+            if resp_name != (existing["responder_name"] or None):
+                audit_diff["responder_name"] = {"from": existing["responder_name"] or None, "to": resp_name}
+            if resp_role != (existing["responder_role"] or None):
+                audit_diff["responder_role"] = {"from": existing["responder_role"] or None, "to": resp_role}
+            if conf_notes != (existing["confirmation_notes"] or ""):
+                audit_diff["confirmation_notes_changed"] = True
+            if src_ev != (existing["source_evidence"] or None):
+                audit_diff["source_evidence_changed"] = True
+            if conf_at != (existing["confirmed_at"] or None):
+                audit_diff["confirmed_at"] = {"from": existing["confirmed_at"] or None, "to": conf_at}
+            if field_diffs:
+                audit_diff["fields"] = field_diffs
+
+            # Pure no-op: return 200 without updating timestamp or inserting an audit_logs row
+            if len(audit_diff) == 1:
+                out_d = dict(existing)
+                out_d["checklist"] = new_cl
+                out_d["is_reference"] = bool(out_d["is_reference"])
+                return self.send_json({
+                    "item": out_d,
+                    "audit_diff": audit_diff,
+                    "no_op": True,
+                    "message": f"No changes detected for PG #{pg_id}; audit log skipped.",
+                })
+
+            # Atomic write: update tracker + write field-level diff audit log in same transaction
+            conn.execute(
+                """
+                UPDATE owner_outreach_tracker SET
+                    outreach_status = ?, checklist_json = ?, confirmation_notes = ?,
+                    source_evidence = ?, confirmed_at = ?, responder_name = ?, responder_role = ?,
+                    updated_by_user_id = ?, updated_at = ?
+                WHERE pg_id = ? AND is_reference = 0
+                """,
+                (new_status, json.dumps(new_cl), conf_notes, src_ev, conf_at, resp_name, resp_role, u["id"], now, pg_id),
+            )
+            log_audit(
+                conn,
+                u["id"],
+                "update_outreach_tracker",
+                "owner_outreach_tracker",
+                pg_id,
+                json.dumps(audit_diff, ensure_ascii=False),
+            )
+            conn.commit()
+            updated = conn.execute("SELECT * FROM owner_outreach_tracker WHERE pg_id = ?", (pg_id,)).fetchone()
+            out_d = dict(updated)
+            out_d["checklist"] = new_cl
+            out_d["is_reference"] = bool(out_d["is_reference"])
+            return self.send_json({"item": out_d, "audit_diff": audit_diff, "no_op": False, "message": f"Outreach tracker saved for PG #{pg_id}."})
+
+        # Research Team: Update internal review notes & evidence references ONLY on Listing Action Queue
+        # (NEVER modifies pgs, recommendation, priority, pricing, contacts, consent, or outreach tracker)
+        m_aq = re.fullmatch(r"/api/research/action-queue/(\d+)", path)
+        if m_aq:
+            u = self.require_auth(conn, roles=("research", "admin"))
+            if not u:
+                return
+            pg_id = int(m_aq.group(1))
+            allowed_keys = {"internal_review_notes", "evidence_references"}
+            disallowed = sorted(k for k in data.keys() if k not in allowed_keys)
+            if disallowed:
+                return self.send_json({
+                    "error": f"Only internal_review_notes and evidence_references may be updated in the Listing Action Queue (disallowed: {', '.join(disallowed)})."
+                }, 400)
+            existing = conn.execute("SELECT * FROM listing_action_queue WHERE pg_id = ?", (pg_id,)).fetchone()
+            if not existing:
+                return self.send_json({"error": "Action queue item not found."}, 404)
+            # Respect existing #401 reference lock and task-assignment scoping
+            ref_row = conn.execute("SELECT is_reference FROM owner_outreach_tracker WHERE pg_id = ?", (pg_id,)).fetchone()
+            if ref_row and ref_row["is_reference"]:
+                return self.send_json({"error": "Reference record #401 is read-only."}, 403)
+            rt_rows = conn.execute("SELECT assigned_to_user_id FROM research_tasks WHERE pg_id = ?", (pg_id,)).fetchall()
+            if u["role"] != "admin":
+                if not rt_rows:
+                    return self.send_json({"error": "You are not authorized to update this queue item (no research task assigned)."}, 403)
+                assigned_ids = {r["assigned_to_user_id"] for r in rt_rows}
+                if u["id"] not in assigned_ids and any(aid is not None for aid in assigned_ids):
+                    return self.send_json({"error": "This listing is assigned to another researcher."}, 403)
+            new_notes = (str(data["internal_review_notes"]).strip()[:1500] or None) if "internal_review_notes" in data else existing["internal_review_notes"]
+            new_refs = (str(data["evidence_references"]).strip()[:1000] or None) if "evidence_references" in data else existing["evidence_references"]
+            notes_changed = new_notes != existing["internal_review_notes"]
+            refs_changed = new_refs != existing["evidence_references"]
+            if not notes_changed and not refs_changed:
+                out_d = dict(existing)
+                out_d["recommendation_label"] = ACTION_QUEUE_RECOMMENDATION_LABELS.get(out_d["recommendation"], out_d["recommendation"])
+                return self.send_json({"item": out_d, "no_op": True, "message": "No changes detected; nothing saved."})
+            now = utc_now_iso()
+            conn.execute(
+                """
+                UPDATE listing_action_queue SET
+                    internal_review_notes = ?, evidence_references = ?,
+                    updated_by_user_id = ?, updated_at = ?
+                WHERE pg_id = ?
+                """,
+                (new_notes, new_refs, u["id"], now, pg_id),
+            )
+            # Audit non-PII boolean change flags ONLY — never dump note or reference text
+            log_audit(
+                conn,
+                u["id"],
+                "update_action_queue_note",
+                "listing_action_queue",
+                pg_id,
+                json.dumps({"pg_id": pg_id, "notes_changed": notes_changed, "evidence_refs_changed": refs_changed}),
+            )
+            conn.commit()
+            updated = conn.execute("SELECT * FROM listing_action_queue WHERE pg_id = ?", (pg_id,)).fetchone()
+            out_d = dict(updated)
+            out_d["recommendation_label"] = ACTION_QUEUE_RECOMMENDATION_LABELS.get(out_d["recommendation"], out_d["recommendation"])
+            return self.send_json({"item": out_d, "no_op": False, "message": f"Internal review note saved for PG #{pg_id}."})
 
         # Admin: Review Owner Update Request (Module 7)
         m_ur = re.fullmatch(r"/api/admin/update-requests/(\d+)", path)
@@ -3025,7 +3575,7 @@ class NammaStayHandler(BaseHTTPRequestHandler):
             log_audit(conn, u["id"], "admin_update_pg", "pg", pg_id, f"approval={approval}, verification={verification}, owner_conf={owner_conf}, featured={is_featured}")
             conn.commit()
             row = conn.execute("SELECT * FROM pgs WHERE id = ?", (pg_id,)).fetchone()
-            return self.send_json({"item": hydrate_pg(conn, row), "message": "Listing updated."})
+            return self.send_json({"item": hydrate_pg(conn, row, include_internal_verification=True), "message": "Listing updated."})
 
         m_ct = re.fullmatch(r"/api/admin/contacts/(\d+)", path)
         if m_ct:
@@ -3044,7 +3594,7 @@ class NammaStayHandler(BaseHTTPRequestHandler):
                 "UPDATE property_contacts SET confirmation_status = ?, confirmed_at = ? WHERE id = ?",
                 (status, now if status == "confirmed" else None, ct_id),
             )
-            log_audit(conn, u["id"], "confirm_contact", "contact", ct_id, f"PG #{row['pg_id']} {row['contact_type']}={row['value']} -> {status}")
+            log_audit(conn, u["id"], "confirm_contact", "contact", ct_id, f"PG #{row['pg_id']} contact_id={ct_id} type={row['contact_type']} status={row['confirmation_status']}->{status}")
             conn.commit()
             updated = conn.execute("SELECT * FROM property_contacts WHERE id = ?", (ct_id,)).fetchone()
             return self.send_json({"item": dict(updated)})

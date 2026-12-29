@@ -21,12 +21,34 @@ export function ownerConfirmationLabel(status) {
   return OWNER_CONF_MAP[status] || "Unconfirmed";
 }
 
+export const VERIFICATION_GUIDE = [
+  { status: "source_listed", label: "Source Listed", cls: "badge-neutral", meaning: "Collected from a public website or open map source (e.g. OpenStreetMap). Not yet confirmed by the owner or physically inspected." },
+  { status: "owner_confirmed", label: "Owner Confirmed", cls: "badge-info", meaning: "Property details were confirmed by the owner or authorised representative. Not yet physically inspected by Namma Stay." },
+  { status: "physically_verified", label: "Physically Verified", cls: "badge-success", meaning: "Checked on-site by an authorised Namma Stay reviewer. Re-confirm current availability and terms directly before paying any deposit." },
+  { status: "needs_update", label: "Needs Update", cls: "badge-danger", meaning: "Details may be outdated or flagged for re-verification. Confirm directly with the property." },
+];
+
+export function verificationExplanation(status) {
+  const found = VERIFICATION_GUIDE.find((g) => g.status === status);
+  if (found) return found.meaning;
+  if (status === "pending_review") return "Awaiting review — not yet confirmed by the owner or physically inspected.";
+  return "Listing status is being reviewed.";
+}
+
 export function verificationBadge(status, isDemo = false) {
   const meta = VER_BADGE_MAP[status] || VER_BADGE_MAP.pending_review;
   const title = isDemo && status === "physically_verified"
     ? "Demo preview badge — illustrates completed physical verification, not a real property check."
-    : meta.label;
+    : `${meta.label}: ${verificationExplanation(status)}`;
   return `<span class="badge ${meta.cls}" title="${esc(title)}">${icon(meta.ic)}<span>${esc(meta.label)}${isDemo && status === "physically_verified" ? " (Demo)" : ""}</span></span>`;
+}
+
+export function geoConfidenceBadge(pg) {
+  if (pg?.geo_validated) {
+    return `<span class="badge badge-success" title="Property pin coordinate has been validated within Bengaluru bounds.">Verified pin</span>`;
+  }
+  const note = pg?.geo_validation_note ? ` (${pg.geo_validation_note})` : "";
+  return `<span class="badge badge-warning" title="Approximate locality or landmark pin — exact building entrance not yet verified${esc(note)}.">Approx. pin</span>`;
 }
 
 export function genderLabel(cat) {
@@ -259,8 +281,12 @@ export function pgCard(pg, { isCompared = false, compareFull = false, compareCou
           </div>
           <div style="text-align:right;">
             <div class="text-xs tabular" style="font-weight:700;color:var(--ink);">${est != null ? `${fmtINR(est)}/mo` : "Not disclosed"}</div>
-            <div class="pg-price-sub">${est != null ? (pr.is_partial ? "Est. total (partial)*" : "Est. monthly total") : "Insufficient cost data"}</div>
+            <div class="pg-price-sub">${est != null ? (pr.is_partial ? "Partial est. (excludes undisclosed)" : "Est. monthly total") : "Insufficient cost data"}</div>
           </div>
+        </div>
+        <div class="text-xs muted" style="display:flex;justify-content:space-between;gap:0.5rem;flex-wrap:wrap;">
+          <span>Deposit: <strong class="tabular" style="color:var(--ink);">${pr.security_deposit != null ? fmtINR(pr.security_deposit) : "Not disclosed"}</strong></span>
+          <span>${pr.one_time_charges != null ? `One-time: <strong class="tabular" style="color:var(--ink);">${fmtINR(pr.one_time_charges)}</strong>` : "One-time: Not disclosed"}</span>
         </div>
 
         <div class="pg-meta-row">
@@ -275,6 +301,7 @@ export function pgCard(pg, { isCompared = false, compareFull = false, compareCou
 
         <div style="margin-top:0.15rem;display:flex;flex-wrap:wrap;gap:0.35rem;align-items:center;">
           ${verificationBadge(pg.verification_status, pg.is_demo)}
+          ${geoConfidenceBadge(pg)}
           <span class="text-xs muted" title="Data source">Source: ${esc(srcShort)}</span>
         </div>
 
@@ -295,7 +322,7 @@ export function pgCard(pg, { isCompared = false, compareFull = false, compareCou
   `;
 }
 
-export function pricingBreakdownCard(pg, { isCompared = false, compareFull = false, compareCount = 0 } = {}) {
+export function pricingBreakdownCard(pg, { isCompared = false, compareFull = false, compareCount = 0, previewMode = false } = {}) {
   const pr = pg.pricing || {};
   const disc = disclosureBadge(pr);
   const basisLabel = pr.base_sharing_label || (pr.base_sharing_count ? sharingLabel(pr.base_sharing_count) : null);
@@ -343,28 +370,38 @@ export function pricingBreakdownCard(pg, { isCompared = false, compareFull = fal
       ` : ""}
 
       <div class="pricing-separates">
-        <div class="pricing-sep-row"><span class="muted">Security deposit (refundable)</span><strong class="tabular">${fmtINR(pr.security_deposit)}</strong></div>
-        <div class="pricing-sep-row"><span class="muted">One-time charges</span><strong class="tabular">${fmtINR(pr.one_time_charges)}</strong></div>
+        <div class="pricing-sep-row"><span class="muted">Security deposit (refundable — confirm terms)</span><strong class="tabular">${pr.security_deposit != null ? fmtINR(pr.security_deposit) : "Not disclosed"}</strong></div>
+        <div class="pricing-sep-row"><span class="muted">One-time charges (kept separate from monthly)</span><strong class="tabular">${pr.one_time_charges != null ? fmtINR(pr.one_time_charges) : "Not disclosed"}</strong></div>
         ${pr.one_time_charges_note ? `<div class="text-xs muted">Note: ${esc(pr.one_time_charges_note)}</div>` : ""}
         ${pr.optional_charges_note ? `<div class="text-xs muted" style="margin-top:0.15rem;"><strong>Optional:</strong> ${esc(pr.optional_charges_note)}</div>` : ""}
       </div>
+      <div class="text-xs muted" style="margin:-0.3rem 0 0.75rem;line-height:1.4;">
+        ${esc(verificationExplanation(pg.verification_status))}
+      </div>
 
       <div class="pricing-actions">
-        ${pg.has_confirmed_phone && pg.confirmed_phone ? `<a class="btn btn-primary btn-block" href="tel:${esc(pg.confirmed_phone)}">${icon("phone")} Call (${esc(pg.confirmed_phone)})</a>` : ""}
-        ${pg.has_confirmed_whatsapp && pg.confirmed_whatsapp ? `<a class="btn btn-soft btn-block" target="_blank" rel="noopener noreferrer" href="https://wa.me/${esc(pg.confirmed_whatsapp.replace(/\D/g, ""))}">${icon("phone")} WhatsApp</a>` : ""}
+        ${!previewMode && pg.has_confirmed_phone && pg.confirmed_phone ? `<a class="btn btn-primary btn-block" href="tel:${esc(pg.confirmed_phone)}">${icon("phone")} Call (${esc(pg.confirmed_phone)})</a>` : ""}
+        ${!previewMode && pg.has_confirmed_whatsapp && pg.confirmed_whatsapp ? `<a class="btn btn-soft btn-block" target="_blank" rel="noopener noreferrer" href="https://wa.me/${esc(pg.confirmed_whatsapp.replace(/\D/g, ""))}">${icon("phone")} WhatsApp</a>` : ""}
         ${pg.official_website ? `<a class="btn btn-secondary btn-block" target="_blank" rel="noopener noreferrer" href="${esc(pg.official_website)}">${icon("globe")} Visit Official Website</a>` : ""}
         ${pg.source_url && pg.source_url !== pg.official_website ? `<a class="btn btn-ghost btn-sm btn-block" target="_blank" rel="noopener noreferrer" href="${esc(pg.source_url)}">${icon("globe")} View Source Record (${esc(pg.source_name || "Source")})</a>` : ""}
-        ${!(pg.has_confirmed_phone || pg.has_confirmed_whatsapp || pg.official_website) ? `
+        ${previewMode ? `
+          <div class="callout callout-info">
+            ${icon("shield")}
+            <div class="text-xs"><strong>Research preview mode.</strong> Phone/WhatsApp buttons and public actions are hidden — this listing is pending review and not public.</div>
+          </div>
+        ` : (!(pg.has_confirmed_phone || pg.has_confirmed_whatsapp || pg.official_website) ? `
           <div class="callout callout-info">
             ${icon("alert")}
             <div class="text-xs"><strong>Confirmed public contact not disclosed.</strong> Namma Stay shows Call/WhatsApp buttons only after confirming a phone number belongs to the property.</div>
           </div>
-        ` : ""}
+        ` : "")}
+        ${!previewMode ? `
         <div class="pricing-action-pair">
           <button type="button" class="btn ${isCompared ? "btn-soft" : "btn-secondary"} btn-sm" data-compare-id="${pg.id}" aria-pressed="${isCompared}" ${!isCompared && compareFull ? "disabled title='Maximum 4 PGs selected'" : ""}>${compareBtnLabel(isCompared, compareCount)}</button>
           <button type="button" class="btn btn-secondary btn-sm" data-fav-id="${pg.id}" aria-pressed="${Boolean(pg.is_favorite)}">${icon(pg.is_favorite ? "heartFilled" : "heart")} ${pg.is_favorite ? "Saved" : "Save PG"}</button>
         </div>
         <button type="button" class="btn btn-ghost btn-sm" data-report-pg="${pg.id}">${icon("flag")} Report incorrect info</button>
+        ` : ""}
       </div>
     </div>
   `;

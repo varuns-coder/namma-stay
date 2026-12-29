@@ -25,8 +25,13 @@ export async function renderAdminPortal(root, ctx) {
             ${verificationBadge(p.verification_status, p.is_demo)}
             ${p.submission_ref ? `<code class="text-xs">${esc(p.submission_ref)}</code>` : ""}
           </div>
-          <h2 style="margin:0 0 0.2rem;">#${p.id} ${esc(p.name)}</h2>
-          <p class="text-xs muted" style="margin:0 0 0.9rem;">${esc(p.address || "Address not disclosed")} · ${esc(p.locality)}, Bengaluru</p>
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.75rem;flex-wrap:wrap;margin-bottom:0.9rem;">
+            <div>
+              <h2 style="margin:0 0 0.2rem;">#${p.id} ${esc(p.name)}</h2>
+              <p class="text-xs muted" style="margin:0;">${esc(p.address || "Address not disclosed")} · ${esc(p.locality)}, Bengaluru</p>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" data-adm-preview="${p.id}">Research Preview</button>
+          </div>
 
           ${d.duplicates.length ? `<div class="callout callout-danger" style="margin-bottom:0.85rem;">Possible duplicate(s): ${d.duplicates.map((x) => `<strong>#${x.id} ${esc(x.name)}</strong> (${esc(x.reason)})`).join(", ")}</div>` : ""}
 
@@ -85,6 +90,10 @@ export async function renderAdminPortal(root, ctx) {
       </div>
     `;
     modal.querySelectorAll("[data-close-modal]").forEach((el) => el.addEventListener("click", (e) => { if (e.target === el || el.classList.contains("modal-close")) closeModal(); }));
+    modal.querySelector("[data-adm-preview]")?.addEventListener("click", () => {
+      closeModal();
+      ctx.navigate(`/research/preview/${pgId}`);
+    });
     modal.querySelectorAll("[data-dos-ct]").forEach((b) => b.addEventListener("click", async () => {
       await api.patch(`/api/admin/contacts/${b.dataset.dosCt}`, { confirmation_status: b.dataset.st });
       showToast(`Contact marked ${b.dataset.st}.`, "success");

@@ -1,6 +1,6 @@
 // Interactive SVG Locality Map with Pan, Zoom, Clickable PG & Landmark Pins
 import { esc, fmtINR } from "./api.js";
-import { genderLabel } from "./components.js";
+import { genderLabel, geoConfidenceBadge } from "./components.js";
 
 const LM_COLORS = {
   college: "#2b6cb0",
@@ -169,14 +169,17 @@ export function renderInteractiveMap(container, {
             <div style="font-weight:700;font-size:0.95rem;line-height:1.25;">${esc(selPg.name)}</div>
             <div class="text-xs muted" style="margin-top:0.15rem;">${esc(selPg.locality)} · ${esc(genderLabel(selPg.gender_category))}</div>
           </div>
-          <button type="button" data-close-pop style="border:none;background:var(--surface-alt);width:24px;height:24px;border-radius:50%;">&times;</button>
+          <button type="button" data-close-pop aria-label="Close property popup" style="border:none;background:var(--surface-alt);width:24px;height:24px;border-radius:50%;">&times;</button>
         </div>
-        <div style="margin:0.55rem 0;display:flex;align-items:baseline;justify-content:space-between;gap:0.5rem;">
+        <div style="margin:0.35rem 0 0.1rem;display:flex;gap:0.35rem;flex-wrap:wrap;align-items:center;">
+          ${geoConfidenceBadge(selPg)}
+          ${selPg.ait_walking_distance_km != null && focusCenter ? `<span class="badge badge-success">Walk ${selPg.ait_walking_distance_km} km</span>` : (selPg.distance_km != null ? `<span class="badge badge-warning">~${selPg.distance_km} km straight-line</span>` : "")}
+        </div>
+        <div style="margin:0.45rem 0;display:flex;align-items:baseline;justify-content:space-between;gap:0.5rem;">
           <div>
             <span style="font-weight:800;color:var(--brand);font-size:1.02rem;" class="tabular">${selPg.pricing?.min_rent != null ? `${fmtINR(selPg.pricing.min_rent)}/mo` : "Not disclosed"}</span>
             <span class="text-xs muted">base rent</span>
           </div>
-          ${selPg.ait_walking_distance_km != null && focusCenter ? `<span class="badge badge-success">Walk ${selPg.ait_walking_distance_km} km</span>` : (selPg.distance_km != null ? `<span class="badge badge-warning">~${selPg.distance_km} km est.</span>` : "")}
         </div>
         ${selPg.ait_driving_distance_km != null && focusCenter ? `<div class="text-xs muted" style="margin-bottom:0.35rem;">Drive from AIT: <strong>${selPg.ait_driving_distance_km} km</strong> (~${selPg.ait_driving_duration_min || "?"} min) · Straight-line: ${selPg.distance_from_ait_km} km</div>` : ""}
         <div class="text-xs muted" style="margin-bottom:0.65rem;">

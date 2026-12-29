@@ -5,7 +5,7 @@ import { initAssistant } from "./assistant.js";
 import { compareBtnLabel, openAuthModal, showToast } from "./components.js";
 import { brandLogo, icon } from "./icons.js";
 import { renderOwnerPortal } from "./owner_portal.js";
-import { renderResearchWorkspace } from "./research_workspace.js";
+import { renderResearchPreview, renderResearchWorkspace } from "./research_workspace.js";
 import {
   renderAuthView,
   renderCompareView,
@@ -353,6 +353,9 @@ async function renderRoute() {
     await renderProfileView(main, ctx);
   } else if (route.startsWith("/owner")) {
     await renderOwnerPortal(main, ctx);
+  } else if (route.startsWith("/research/preview/")) {
+    const pid = decodeURIComponent(route.slice("/research/preview/".length)).split(/[/?#]/)[0];
+    await renderResearchPreview(main, ctx, pid);
   } else if (route.startsWith("/research")) {
     await renderResearchWorkspace(main, ctx);
   } else if (route.startsWith("/admin")) {

@@ -1,9 +1,11 @@
 // Namma Stay Page Views
 import { api, esc, fmtDate, fmtINR } from "./api.js";
 import {
+  VERIFICATION_GUIDE,
   disclosureBadge,
   foodSummary,
   genderLabel,
+  geoConfidenceBadge,
   mountAuthUI,
   openLightbox,
   openReportModal,
@@ -16,6 +18,7 @@ import {
   sharingLabel,
   showToast,
   verificationBadge,
+  verificationExplanation,
 } from "./components.js";
 import { icon } from "./icons.js";
 import { renderInteractiveMap } from "./map.js";
@@ -27,6 +30,7 @@ export async function renderHomeView(root, ctx) {
 
   let featured = [];
   let recent = [];
+  let homeLoadErr = null;
   try {
     const [fRes, rRes] = await Promise.all([
       api.get("/api/pgs?limit=6&sort=relevance"),
@@ -34,7 +38,9 @@ export async function renderHomeView(root, ctx) {
     ]);
     featured = fRes.items || [];
     recent = rRes.items || [];
-  } catch {}
+  } catch (err) {
+    homeLoadErr = err?.message || "Could not load PG listings right now.";
+  }
 
   const allLocalities = meta.localities || [];
   const featuredLocNames = [
@@ -153,11 +159,13 @@ export async function renderHomeView(root, ctx) {
         </div>
         ${featured.length
           ? `<div class="pg-grid">${featured.map((pg) => pgCard(pg, { isCompared: compareIds.includes(pg.id), compareFull: compareIds.length >= 4, compareCount: compareIds.length })).join("")}</div>`
-          : renderEmptyState(
-              "No Bengaluru listings available yet",
-              "Namma Stay never invents PG listings. Import permitted Bengaluru records or submit a listing through the Owner Portal.",
-              `<button type="button" class="btn btn-primary btn-sm" data-nav="/owner">Submit Your PG</button>`
-            )}
+          : homeLoadErr
+            ? `<div class="callout callout-danger" role="alert">${icon("alert")} <div><strong>Unable to load listings.</strong> ${esc(homeLoadErr)} <button type="button" class="btn btn-secondary btn-sm" id="btn-home-retry" style="margin-left:0.5rem;">Try again</button></div></div>`
+            : renderEmptyState(
+                "No Bengaluru listings available yet",
+                "Namma Stay never invents PG listings. Import permitted Bengaluru records or submit a listing through the Owner Portal.",
+                `<button type="button" class="btn btn-primary btn-sm" data-nav="/owner">Submit Your PG</button>`
+              )}
       </div>
     </section>
 
@@ -193,33 +201,6 @@ export async function renderHomeView(root, ctx) {
         </div>
       </div>
     </section>
-
-    ${meta.ait_campus ? `
-    <section class="section" style="padding-top:2rem;padding-bottom:1.5rem;">
-      <div class="container">
-        <div class="ait-spotlight">
-          <div>
-            <span class="badge badge-success">${icon("compass")} Priority Locality Collection</span>
-            <h2 style="margin:0.55rem 0 0.35rem;font-size:1.55rem;">PGs Near Acharya Institute of Technology</h2>
-            <p class="text-sm muted" style="margin:0;">
-              Dedicated Soladevanahalli, Bengaluru (560107) collection within ~5 km of <strong>AIT</strong> — with actual walking &amp; driving route distances where available via OSRM/OpenStreetMap. Strictly scoped to AIT Soladevanahalli (not other Acharya institutions).
-            </p>
-            <div class="ait-subarea-chips">
-              ${(meta.ait_campus.subareas || []).map((sa) => `<span class="mini-tag">${esc(sa)}</span>`).join("")}
-            </div>
-            <div style="display:flex;flex-wrap:wrap;gap:0.6rem;">
-              <button type="button" class="btn btn-primary" data-nav="/acharya-institute">Explore AIT Collection (${meta.ait_campus.listing_count || 0}) →</button>
-              <button type="button" class="btn btn-secondary" data-ait-quick-filter="1">Filter in Explore</button>
-            </div>
-          </div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.75rem;">
-            <div class="stat-card"><div class="stat-num">${meta.ait_campus.listing_count || 0}</div><div class="stat-label">Real PGs ≤ 5 km</div></div>
-            <div class="stat-card"><div class="stat-num">5 km</div><div class="stat-label">Campus Radius</div></div>
-            <div class="stat-card" style="grid-column:span 2;"><div class="text-xs muted"><strong>Verified Campus Pin:</strong> ${esc(meta.ait_campus.address)}</div></div>
-          </div>
-        </div>
-      </div>
-    </section>` : ""}
 
     <section class="section">
       <div class="container">
@@ -331,6 +312,7 @@ export async function renderHomeView(root, ctx) {
   root.querySelector("[data-ait-quick-filter]")?.addEventListener("click", () => {
     applySearch({ near_ait: "1", sort: "distance_ait" });
   });
+  root.querySelector("#btn-home-retry")?.addEventListener("click", () => renderHomeView(root, ctx));
 }
 
 // ==================== 2. SEARCH & FILTERS ====================
@@ -371,7 +353,7 @@ export async function renderExploreView(root, ctx) {
             Near Acharya Institute (AIT)
           </label>
           <div style="margin-top:0.45rem;">
-            <select id="f-ait-radius" class="select" style="font-size:0.82rem;padding:0.35rem 0.55rem;">
+            <select id="f-ait-radius" aria-label="Distance radius from AIT" class="select" style="font-size:0.82rem;padding:0.35rem 0.55rem;">
               <option value="" ${!filters.max_ait_km ? "selected" : ""}>Default radius (≤ 5 km)</option>
               <option value="1" ${filters.max_ait_km === "1" ? "selected" : ""}>Within 1 km</option>
               <option value="2" ${filters.max_ait_km === "2" ? "selected" : ""}>Within 2 km</option>
@@ -401,8 +383,8 @@ export async function renderExploreView(root, ctx) {
         <div class="filter-group">
           <span class="filter-label">Monthly Rent Budget (₹)</span>
           <div class="form-row">
-            <input id="f-min-rent" class="input" type="number" min="0" step="500" placeholder="Min" value="${esc(filters.min_rent || "")}" />
-            <input id="f-max-rent" class="input" type="number" min="0" step="500" placeholder="Max" value="${esc(filters.max_rent || "")}" />
+            <input id="f-min-rent" aria-label="Minimum monthly rent in rupees" class="input" type="number" min="0" step="500" placeholder="Min" value="${esc(filters.min_rent || "")}" />
+            <input id="f-max-rent" aria-label="Maximum monthly rent in rupees" class="input" type="number" min="0" step="500" placeholder="Max" value="${esc(filters.max_rent || "")}" />
           </div>
         </div>
 
@@ -548,15 +530,22 @@ export async function renderExploreView(root, ctx) {
         grid.innerHTML = `<div class="pg-grid">${items.map((pg) => pgCard(pg, { isCompared: ctx.compareIds.includes(pg.id), compareFull: ctx.compareIds.length >= 4, compareCount: ctx.compareIds.length, showAitDistance: currentFilters.near_ait === "1" || currentFilters.sort === "distance_ait" || currentFilters.sort === "distance_ait_straight" })).join("")}</div>`;
       }
     } catch (err) {
-      grid.innerHTML = `<div class="callout callout-danger">${esc(err.message)}</div>`;
+      grid.innerHTML = `<div class="callout callout-danger" role="alert">${icon("alert")} <div><strong>Unable to load listings.</strong> ${esc(err.message)} <button type="button" class="btn btn-secondary btn-sm" id="btn-explore-retry" style="margin-left:0.5rem;">Try again</button></div></div>`;
+      grid.querySelector("#btn-explore-retry")?.addEventListener("click", () => loadResults(currentFilters));
     }
   }
 
-  root.querySelector("#btn-apply-filters").addEventListener("click", () => {
+  const applyNow = () => {
     const next = collectFilters();
     setFilters(next);
     root.querySelector("#filter-panel").classList.remove("open");
     loadResults(next);
+  };
+  root.querySelector("#btn-apply-filters").addEventListener("click", applyNow);
+  ["#f-q", "#f-min-rent", "#f-max-rent"].forEach((sel) => {
+    root.querySelector(sel)?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); applyNow(); }
+    });
   });
   root.querySelector("#f-sort").addEventListener("change", () => {
     const next = collectFilters();
@@ -634,24 +623,35 @@ export async function renderMapView(root, ctx) {
 
   async function refresh() {
     const qs = activeLm ? `?landmark_id=${activeLm}&sort=distance` : "";
-    const res = await api.get(`/api/pgs${qs}`);
+    const listEl = root.querySelector("#map-pg-list");
+    listEl.innerHTML = `<div class="skeleton" style="height:180px;margin:0.5rem;"></div>`;
+    let res;
+    try {
+      res = await api.get(`/api/pgs${qs}`);
+    } catch (err) {
+      listEl.innerHTML = `<div class="callout callout-danger" role="alert" style="margin:0.5rem;">${icon("alert")} <div><strong>Could not load map listings.</strong> ${esc(err.message)} <button type="button" class="btn btn-secondary btn-sm" id="btn-map-retry" style="margin-left:0.4rem;">Retry</button></div></div>`;
+      listEl.querySelector("#btn-map-retry")?.addEventListener("click", refresh);
+      return;
+    }
     pgs = res.items || [];
     if (!selectedId && pgs.length) selectedId = pgs[0].id;
 
-    const listEl = root.querySelector("#map-pg-list");
-    listEl.innerHTML = pgs.map((pg) => `
+    listEl.innerHTML = pgs.length ? pgs.map((pg) => `
       <div class="map-pg-item ${Number(pg.id) === Number(selectedId) ? "active" : ""}" data-list-pg="${pg.id}">
         <div style="display:flex;justify-content:space-between;gap:0.5rem;align-items:flex-start;">
           <strong style="font-size:0.9rem;">${esc(pg.name)}</strong>
-          ${pg.distance_km != null ? `<span class="badge badge-warning">~${pg.distance_km} km</span>` : ""}
+          ${pg.distance_km != null ? `<span class="badge badge-warning">~${pg.distance_km} km straight-line</span>` : ""}
         </div>
-        <div class="text-xs muted">${esc(pg.locality)} · ${esc(genderLabel(pg.gender_category))}</div>
+        <div class="text-xs muted" style="display:flex;gap:0.35rem;flex-wrap:wrap;align-items:center;margin-top:0.15rem;">
+          <span>${esc(pg.locality)} · ${esc(genderLabel(pg.gender_category))}</span>
+          ${geoConfidenceBadge(pg)}
+        </div>
         <div style="margin-top:0.35rem;display:flex;justify-content:space-between;align-items:center;" class="text-xs">
           <span class="tabular" style="font-weight:700;color:var(--brand);">Rent ${fmtINR(pg.pricing?.min_rent)}/mo</span>
-          <span>Est. ${pg.pricing?.estimated_monthly_total != null ? fmtINR(pg.pricing.estimated_monthly_total) + "/mo" + (pg.pricing.is_partial ? " (partial)" : "") : "N/A"}</span>
+          <span>Est. ${pg.pricing?.estimated_monthly_total != null ? fmtINR(pg.pricing.estimated_monthly_total) + "/mo" + (pg.pricing.is_partial ? " (partial)" : "") : "Not disclosed"}</span>
         </div>
       </div>
-    `).join("");
+    `).join("") : `<div class="text-sm muted" style="padding:1rem;">No approved listings available on the map yet.</div>`;
 
     listEl.querySelectorAll("[data-list-pg]").forEach((el) => {
       el.addEventListener("click", () => {
@@ -811,8 +811,15 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
               ${icon("shield")}
               <div class="text-xs">
                 <strong>Verification Status — ${esc(pg.verification_status.replace(/_/g, " ").toUpperCase())}:</strong>
-                ${esc(pg.verification_notes || "No verification notes recorded.")}
+                ${esc(verificationExplanation(pg.verification_status))}
+                ${pg.verification_notes ? `<div style="margin-top:0.25rem;">${esc(pg.verification_notes)}</div>` : ""}
                 ${pg.verified_at ? `<div>Physically verified timestamp: ${fmtDate(pg.verified_at)}</div>` : ""}
+                <details style="margin-top:0.45rem;">
+                  <summary style="cursor:pointer;font-weight:600;color:var(--brand);">What do these verification statuses mean?</summary>
+                  <ul style="margin:0.35rem 0 0;padding-left:1.1rem;display:flex;flex-direction:column;gap:0.25rem;">
+                    ${VERIFICATION_GUIDE.map((g) => `<li><strong>${esc(g.label)}:</strong> ${esc(g.meaning)}</li>`).join("")}
+                  </ul>
+                </details>
               </div>
             </div>
             <div class="source-meta-grid">
@@ -830,9 +837,9 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
                 <strong>${esc(ownerConfirmationLabel(pg.owner_confirmation_status))}</strong>
               </div>
               <div class="source-meta-item">
-                <div class="label">Bengaluru Geo Validation</div>
-                <strong>${pg.geo_validated ? "Validated" : "Pending"}</strong>
-                <div class="text-xs muted tabular">${Number(pg.lat).toFixed(5)}, ${Number(pg.lng).toFixed(5)}</div>
+                <div class="label">Location Pin Confidence</div>
+                <div style="margin-top:0.2rem;">${geoConfidenceBadge(pg)}</div>
+                <div class="text-xs muted tabular" style="margin-top:0.15rem;">${Number(pg.lat).toFixed(5)}, ${Number(pg.lng).toFixed(5)}</div>
               </div>
             </div>
             ${pg.license_attribution ? `<p class="text-xs muted" style="margin:0.7rem 0 0;"><strong>Attribution:</strong> ${esc(pg.license_attribution)}</p>` : ""}
@@ -952,7 +959,7 @@ export async function renderPgDetailView(root, ctx, slugOrId) {
           <section class="detail-section" aria-labelledby="sec-location">
             <h2 id="sec-location">${icon("map")} Location &amp; Nearby Essentials</h2>
             <div id="detail-map-wrap" style="margin-bottom:1rem;"></div>
-            <p class="text-xs muted" style="margin:0 0 0.6rem;">Distances are straight-line estimates from demo coordinates — verify actual commute times before deciding.</p>
+            <p class="text-xs muted" style="margin:0 0 0.6rem;">Straight-line estimates from recorded listing coordinates (${pg.geo_validated ? "verified pin" : "approximate locality/landmark pin — not verified"}) — confirm actual commute time before deciding.</p>
             <div style="overflow-x:auto;">
               <table class="data-table" aria-label="Nearby colleges, offices, metro stations, and essentials">
                 <thead><tr><th scope="col">Landmark</th><th scope="col">Type</th><th scope="col">Distance (est.)</th></tr></thead>
@@ -1138,7 +1145,14 @@ export async function renderCompareView(root, ctx) {
       return;
     }
     const qs = `ids=${ids.join(",")}${lmId ? `&landmark_id=${lmId}` : ""}`;
-    const res = await api.get(`/api/compare?${qs}`);
+    let res;
+    try {
+      res = await api.get(`/api/compare?${qs}`);
+    } catch (err) {
+      root.innerHTML = `<div class="container" style="padding:3rem 0;">${renderEmptyState("Unable to load comparison", err.message, `<button type="button" class="btn btn-primary btn-sm" id="btn-cmp-retry">Try again</button>`)}</div>`;
+      root.querySelector("#btn-cmp-retry")?.addEventListener("click", loadAndRender);
+      return;
+    }
     const items = res.items || [];
     const hl = res.highlights || {};
 
@@ -1212,6 +1226,10 @@ export async function renderCompareView(root, ctx) {
         vals: items.map((p) => ({ html: verificationBadge(p.verification_status, p.is_demo) })),
       },
       {
+        label: "Location Pin Confidence",
+        vals: items.map((p) => ({ html: geoConfidenceBadge(p), raw: p.geo_validated ? "verified" : "approx" })),
+      },
+      {
         label: "Owner Confirmation",
         vals: items.map((p) => ({ txt: ownerConfirmationLabel(p.owner_confirmation_status) })),
       },
@@ -1280,7 +1298,7 @@ export async function renderCompareView(root, ctx) {
                         <a href="#/pg/${esc(p.slug)}" data-nav="/pg/${esc(p.slug)}" style="font-size:0.95rem;font-weight:700;color:var(--ink);">${esc(p.name)}</a>
                         <div class="text-xs muted">${esc(p.locality)}</div>
                       </div>
-                      <button type="button" class="btn-ghost" style="border:none;padding:0;font-size:1.1rem;" data-rm-cmp="${p.id}" aria-label="Remove from compare">&times;</button>
+                      <button type="button" class="btn-ghost" style="border:none;padding:0;font-size:1.1rem;" data-rm-cmp="${p.id}" aria-label="Remove ${esc(p.name)} from comparison">&times;</button>
                     </div>
                   </th>
                 `).join("")}
@@ -1299,6 +1317,9 @@ export async function renderCompareView(root, ctx) {
             </tbody>
           </table>
         </div>
+        <p class="text-xs muted" style="margin:0.75rem 0 0;">
+          <strong>Note:</strong> Partial totals exclude undisclosed or metered mandatory recurring charges. Deposits and one-time fees are shown separately from monthly costs. <em>Source Listed</em> does not mean owner-confirmed or physically verified.
+        </p>
       </div>
     `;
 
@@ -2089,6 +2110,7 @@ export async function renderAitView(root, ctx) {
   root.innerHTML = `<div class="container" style="padding:3rem 0;"><div class="skeleton" style="height:280px;"></div></div>`;
 
   let radius = "5";
+  let qText = "";
   let gender = "";
   let verStatus = "";
   let maxBudget = "";
@@ -2102,6 +2124,7 @@ export async function renderAitView(root, ctx) {
   async function draw() {
     const qs = new URLSearchParams();
     if (radius) qs.set("max_ait_km", radius);
+    if (qText) qs.set("q", qText);
     if (gender) qs.set("gender", gender);
     if (verStatus) qs.set("verification_status", verStatus);
     if (maxBudget) qs.set("max_rent", maxBudget);
@@ -2114,7 +2137,8 @@ export async function renderAitView(root, ctx) {
     try {
       data = await api.get(`/api/collections/acharya-institute?${qs.toString()}`);
     } catch (err) {
-      root.innerHTML = `<div class="container" style="padding:3rem 0;">${renderEmptyState("Unable to load AIT collection", err.message)}</div>`;
+      root.innerHTML = `<div class="container" style="padding:3rem 0;">${renderEmptyState("Unable to load AIT collection", err.message, `<button type="button" class="btn btn-primary btn-sm" id="btn-ait-err-retry">Try again</button>`)}</div>`;
+      root.querySelector("#btn-ait-err-retry")?.addEventListener("click", draw);
       return;
     }
 
@@ -2148,63 +2172,65 @@ export async function renderAitView(root, ctx) {
 
       <div class="container" style="padding:1.5rem 0 4rem;">
         <div class="stat-grid">
-          <div class="stat-card"><div class="stat-num">${st.total_within_5km}</div><div class="stat-label">Real PGs within 5 km</div></div>
+          <div class="stat-card"><div class="stat-num">${st.total_within_5km}</div><div class="stat-label">Approved PGs within 5 km</div></div>
           <div class="stat-card"><div class="stat-num" style="color:var(--ok);">${st.within_1km}</div><div class="stat-label">Within 1 km of Campus</div></div>
           <div class="stat-card"><div class="stat-num">${st.boys} / ${st.girls} / ${st.unisex}</div><div class="stat-label">Boys / Girls / Unisex (${st.not_disclosed} unspec.)</div></div>
-          <div class="stat-card"><div class="stat-num" style="color:var(--brand);">${st.with_route_data}</div><div class="stat-label">With Walking &amp; Driving Routes</div></div>
+          <div class="stat-card"><div class="stat-num" style="color:var(--brand);">${st.with_rent ?? 0}</div><div class="stat-label">With Disclosed Rent (${st.with_route_data} routed)</div></div>
         </div>
 
-        <div class="ait-filter-bar">
-          <label class="text-xs muted" style="font-weight:700;">Filter AIT PGs:</label>
-          <select id="ait-f-radius" class="select" style="width:auto;">
+        <div class="ait-filter-bar" role="search" aria-label="Filter PGs near AIT">
+          <label for="ait-f-q" class="text-xs muted" style="font-weight:700;">Filter AIT PGs:</label>
+          <input id="ait-f-q" aria-label="Search AIT PG name or locality" class="input" style="width:170px;" placeholder="Name or locality..." value="${esc(qText)}" />
+          <select id="ait-f-radius" aria-label="Radius from AIT" class="select" style="width:auto;">
             <option value="1" ${radius === "1" ? "selected" : ""}>Within 1 km</option>
             <option value="2" ${radius === "2" ? "selected" : ""}>Within 2 km</option>
             <option value="3" ${radius === "3" ? "selected" : ""}>Within 3 km</option>
             <option value="5" ${radius === "5" ? "selected" : ""}>Within 5 km (All)</option>
           </select>
-          <select id="ait-f-gender" class="select" style="width:auto;">
+          <select id="ait-f-gender" aria-label="PG category" class="select" style="width:auto;">
             <option value="">All Categories</option>
             <option value="boys" ${gender === "boys" ? "selected" : ""}>Boys PG</option>
             <option value="girls" ${gender === "girls" ? "selected" : ""}>Girls PG</option>
             <option value="unisex" ${gender === "unisex" ? "selected" : ""}>Unisex / Co-Living</option>
             <option value="not_disclosed" ${gender === "not_disclosed" ? "selected" : ""}>Not disclosed</option>
           </select>
-          <select id="ait-f-budget" class="select" style="width:auto;">
+          <select id="ait-f-budget" aria-label="Maximum monthly budget" class="select" style="width:auto;">
             <option value="" ${!maxBudget ? "selected" : ""}>Any Budget</option>
             <option value="6000" ${maxBudget === "6000" ? "selected" : ""}>Up to ₹6,000</option>
             <option value="8000" ${maxBudget === "8000" ? "selected" : ""}>Up to ₹8,000</option>
             <option value="10000" ${maxBudget === "10000" ? "selected" : ""}>Up to ₹10,000</option>
             <option value="15000" ${maxBudget === "15000" ? "selected" : ""}>Up to ₹15,000</option>
           </select>
-          <select id="ait-f-sharing" class="select" style="width:auto;">
+          <select id="ait-f-sharing" aria-label="Room sharing type" class="select" style="width:auto;">
             <option value="" ${!sharing ? "selected" : ""}>Any Sharing</option>
             <option value="1" ${sharing === "1" ? "selected" : ""}>Single</option>
             <option value="2" ${sharing === "2" ? "selected" : ""}>Double</option>
             <option value="3" ${sharing === "3" ? "selected" : ""}>Triple</option>
             <option value="4" ${sharing === "4" ? "selected" : ""}>Four</option>
           </select>
-          <select id="ait-f-food" class="select" style="width:auto;">
+          <select id="ait-f-food" aria-label="Food plan" class="select" style="width:auto;">
             <option value="" ${!foodInc ? "selected" : ""}>Any Food Plan</option>
             <option value="1" ${foodInc === "1" ? "selected" : ""}>Food Included</option>
             <option value="0" ${foodInc === "0" ? "selected" : ""}>Food Separate</option>
           </select>
-          <select id="ait-f-amenity" class="select" style="width:auto;">
+          <select id="ait-f-amenity" aria-label="Amenity" class="select" style="width:auto;">
             <option value="" ${!amenity ? "selected" : ""}>Any Amenity</option>
             ${(ctx.meta.amenities || []).map((a) => `<option value="${esc(a.slug)}" ${amenity === a.slug ? "selected" : ""}>${esc(a.label)}</option>`).join("")}
           </select>
-          <select id="ait-f-status" class="select" style="width:auto;">
+          <select id="ait-f-status" aria-label="Listing verification status" class="select" style="width:auto;">
             <option value="">Any Listing Status</option>
             <option value="physically_verified" ${verStatus === "physically_verified" ? "selected" : ""}>Physically Verified</option>
             <option value="owner_confirmed" ${verStatus === "owner_confirmed" ? "selected" : ""}>Owner Confirmed</option>
             <option value="source_listed" ${verStatus === "source_listed" ? "selected" : ""}>Source Listed</option>
             <option value="needs_update" ${verStatus === "needs_update" ? "selected" : ""}>Needs Update</option>
           </select>
-          <select id="ait-f-sort" class="select" style="width:auto;">
+          <select id="ait-f-sort" aria-label="Sort AIT listings" class="select" style="width:auto;">
             <option value="distance_ait" ${sortBy === "distance_ait" ? "selected" : ""}>Nearest walking / driving</option>
             <option value="distance_ait_straight" ${sortBy === "distance_ait_straight" ? "selected" : ""}>Nearest straight-line</option>
             <option value="lowest_cost" ${sortBy === "lowest_cost" ? "selected" : ""}>Lowest monthly rent</option>
             <option value="recently_updated" ${sortBy === "recently_updated" ? "selected" : ""}>Recently updated</option>
           </select>
+          ${(qText || radius !== "5" || gender || verStatus || maxBudget || sharing || foodInc || amenity || sortBy !== "distance_ait") ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-ait-reset-bar">Reset</button>` : ""}
           <strong class="text-sm" style="margin-left:auto;">${items.length} listing${items.length === 1 ? "" : "s"} shown</strong>
         </div>
 
@@ -2216,15 +2242,18 @@ export async function renderAitView(root, ctx) {
                   <strong style="font-size:0.9rem;">${esc(pg.name)}</strong>
                   ${pg.ait_walking_distance_km != null
                     ? `<span class="badge badge-success">${pg.ait_walking_distance_km} km walk</span>`
-                    : (pg.distance_from_ait_km != null ? `<span class="badge badge-warning">~${pg.distance_from_ait_km} km</span>` : "")}
+                    : (pg.distance_from_ait_km != null ? `<span class="badge badge-warning">~${pg.distance_from_ait_km} km straight-line</span>` : "")}
                 </div>
-                <div class="text-xs muted">${esc(pg.locality)} · ${esc(genderLabel(pg.gender_category))}</div>
+                <div class="text-xs muted" style="display:flex;gap:0.35rem;flex-wrap:wrap;align-items:center;margin-top:0.15rem;">
+                  <span>${esc(pg.locality)} · ${esc(genderLabel(pg.gender_category))}</span>
+                  ${geoConfidenceBadge(pg)}
+                </div>
                 <div class="text-xs muted" style="margin-top:0.25rem;">
                   ${pg.ait_driving_distance_km != null ? `Drive: ${pg.ait_driving_distance_km} km (~${pg.ait_driving_duration_min || "?"}m) · ` : ""}
                   Rent: ${pg.pricing?.min_rent != null ? `${fmtINR(pg.pricing.min_rent)}/mo` : "Not disclosed"}
                 </div>
               </div>
-            `).join("") : `<div class="muted text-sm" style="padding:1rem;">No listings match these filters.</div>`}
+            `).join("") : `<div class="muted text-sm" style="padding:1rem;">No approved listings match these filters.</div>`}
           </div>
           <div id="ait-map-wrap"></div>
         </div>
@@ -2283,6 +2312,9 @@ export async function renderAitView(root, ctx) {
       });
     });
 
+    const resetAit = () => { qText = ""; radius = "5"; gender = ""; verStatus = ""; maxBudget = ""; sharing = ""; foodInc = ""; amenity = ""; sortBy = "distance_ait"; draw(); };
+    root.querySelector("#ait-f-q").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); qText = e.target.value.trim(); draw(); } });
+    root.querySelector("#ait-f-q").addEventListener("change", (e) => { qText = e.target.value.trim(); draw(); });
     root.querySelector("#ait-f-radius").addEventListener("change", (e) => { radius = e.target.value; draw(); });
     root.querySelector("#ait-f-gender").addEventListener("change", (e) => { gender = e.target.value; draw(); });
     root.querySelector("#ait-f-budget").addEventListener("change", (e) => { maxBudget = e.target.value; draw(); });
@@ -2291,9 +2323,10 @@ export async function renderAitView(root, ctx) {
     root.querySelector("#ait-f-amenity").addEventListener("change", (e) => { amenity = e.target.value; draw(); });
     root.querySelector("#ait-f-status").addEventListener("change", (e) => { verStatus = e.target.value; draw(); });
     root.querySelector("#ait-f-sort").addEventListener("change", (e) => { sortBy = e.target.value; draw(); });
-    root.querySelector("#btn-ait-reset")?.addEventListener("click", () => { radius = "5"; gender = ""; verStatus = ""; maxBudget = ""; sharing = ""; foodInc = ""; amenity = ""; sortBy = "distance_ait"; draw(); });
+    root.querySelector("#btn-ait-reset")?.addEventListener("click", resetAit);
+    root.querySelector("#btn-ait-reset-bar")?.addEventListener("click", resetAit);
     root.querySelector("#btn-ait-open-explore")?.addEventListener("click", () => {
-      ctx.applySearch({ near_ait: "1", max_ait_km: radius, gender, verification_status: verStatus, sort: sortBy });
+      ctx.applySearch({ q: qText, near_ait: "1", max_ait_km: radius, gender, verification_status: verStatus, sort: sortBy });
     });
   }
 
