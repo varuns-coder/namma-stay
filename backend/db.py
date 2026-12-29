@@ -2326,10 +2326,15 @@ def hydrate_pg(
                     (pg_id,),
                 ).fetchall()
             ]
+        ps_cols = (
+            "source_name, source_type, source_url, advertised_rent_note, collected_at, notes"
+            if include_internal_verification
+            else "source_name, source_type, source_url, advertised_rent_note, collected_at"
+        )
         pg["property_sources"] = [
             dict(ps)
             for ps in conn.execute(
-                "SELECT source_name, source_type, source_url, advertised_rent_note, collected_at, notes FROM property_sources WHERE pg_id = ? ORDER BY id DESC",
+                f"SELECT {ps_cols} FROM property_sources WHERE pg_id = ? ORDER BY id DESC",
                 (pg_id,),
             ).fetchall()
         ]
